@@ -13,5 +13,6 @@ accounts/
 # 本地通知配置可能包含 Webhook、Secret 和 SendKey
 .env
 .env.tmp
-# Web 控制台运行历史（含脱敏后的汇报文本）
+# Web 控制台远程访问令牌与运行历史
+.dashboard_token
 dashboard_runs.jsonl

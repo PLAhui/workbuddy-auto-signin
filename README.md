@@ -30,13 +30,16 @@
 在原有两个 CLI 脚本外加了一层零依赖的可视化面板，不改动 `signin.py` / `qoder_signin.py`，可直接与上游同步：
 
 ```bash
-python3 dashboard.py                 # 打开 http://127.0.0.1:8765
-python3 dashboard.py --port 9000     # 自定义端口
+python3 dashboard.py                              # 默认仅监听 127.0.0.1:8765
+python3 dashboard.py --host 0.0.0.0 --port 8765   # Tailscale / 局域网访问，自动启用访问令牌
+python3 dashboard.py --host 0.0.0.0 --token 自定义至少16位令牌
 ```
+
+远程访问时启动日志会打印访问令牌，并保存到 `.dashboard_token`（权限 0600，已加入 `.gitignore`）；浏览器打开后输入一次令牌即可解锁（存在当前标签页会话中）。**仅在 Tailscale / VPN / 可信局域网使用，勿直接暴露公网，建议配合 HTTPS 反向代理。**
 
 功能：今日签到/积分概览、一键触发 WorkBuddy 与 Qoder 各类命令、多账号绑定/切换/解绑、脱敏运行日志时间线、通知配置（`.env` 权限 0600）、系统定时任务只读探测。
 
-安全边界：仅监听 `127.0.0.1`，命令白名单且不使用 shell，POST 需同源 CSRF 校验，输出脱敏且不回显令牌；运行 `python3 -m unittest tests.test_dashboard -v` 可验证（测试不触网、不读真实凭据）。
+安全边界：命令白名单且不使用 shell，POST 需同源 CSRF 校验，远程访问强制令牌认证，输出脱敏且不回显令牌；运行 `python3 -m unittest tests.test_dashboard -v` 可验证（测试不触网、不读真实凭据）。
 
 ## 💖 赞助商
 

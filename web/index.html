@@ -197,6 +197,16 @@
     </footer>
   </main>
 
+  <div id="auth-overlay" class="auth-overlay" hidden>
+    <div class="card auth-card">
+      <h2>需要访问令牌</h2>
+      <p class="muted">此控制台已开启远程访问保护。请输入启动 <code>dashboard.py</code> 时打印的令牌（也保存在 <code>.dashboard_token</code>）。</p>
+      <input id="auth-token" type="password" placeholder="粘贴访问令牌" autocomplete="off">
+      <button class="btn btn-primary" id="auth-submit" type="button">解锁控制台</button>
+      <p id="auth-error" class="auth-error"></p>
+    </div>
+  </div>
+
   <script src="/app.js"></script>
 </body>
 </html>

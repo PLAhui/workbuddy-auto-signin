@@ -1,17 +1,31 @@
 (() => {
   const $ = (id) => document.getElementById(id);
+  const TOKEN_KEY = "workbuddy-dashboard-token";
   const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   }[c]));
 
+  function showAuth() {
+    if ($("auth-overlay").hidden) $("auth-token").focus();
+    $("auth-overlay").hidden = false;
+  }
+
   async function api(path, options = {}) {
-    const init = Object.assign({ headers: { "X-Dashboard-Request": "1" } }, options);
+    const token = sessionStorage.getItem(TOKEN_KEY) || "";
+    const init = Object.assign({ headers: { "X-Dashboard-Request": "1", "X-Dashboard-Token": token } }, options);
     if (init.body && typeof init.body === "object" && !(init.body instanceof FormData)) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(init.body);
     }
     const resp = await fetch(path, init);
     const data = await resp.json().catch(() => ({}));
+    if (resp.status === 401) {
+      sessionStorage.removeItem(TOKEN_KEY);
+      showAuth();
+      const err = new Error(data.error || "需要访问令牌");
+      err.authRequired = true;
+      throw err;
+    }
     if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
     return data;
   }
@@ -179,8 +193,9 @@
       renderOverview(overview);
       renderLogs(logs.entries || []);
       renderConfig(cfg);
+      $("auth-overlay").hidden = true;
     } catch (err) {
-      $("env-chip").textContent = "连接失败：" + err.message;
+      if (!err.authRequired) $("env-chip").textContent = "连接失败：" + err.message;
     }
   }
 
@@ -243,6 +258,23 @@
       alert("已清空通知配置");
     } catch (err) { alert("清空失败：" + err.message); }
   });
+
+  async function unlock() {
+    const token = $("auth-token").value.trim();
+    if (!token) return;
+    $("auth-error").textContent = "";
+    sessionStorage.setItem(TOKEN_KEY, token);
+    try {
+      await api("/api/overview");
+      $("auth-overlay").hidden = true;
+      $("auth-token").value = "";
+      refreshAll();
+    } catch (err) {
+      $("auth-error").textContent = err.authRequired ? "令牌不正确，请重试" : err.message;
+    }
+  }
+  $("auth-submit").addEventListener("click", unlock);
+  $("auth-token").addEventListener("keydown", (ev) => { if (ev.key === "Enter") unlock(); });
 
   refreshAll();
   setInterval(refreshAll, 15000);

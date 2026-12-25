@@ -148,6 +148,33 @@ class DashboardHttpTests(unittest.TestCase):
         status, _ = self.request("GET", "/api/nope")
         self.assertEqual(status, 404)
 
+    def test_remote_mode_requires_token(self):
+        token = "test-token-at-least-16-chars"
+        with mock.patch.object(dashboard, "AUTH_TOKEN", token):
+            status, _ = self.request("GET", "/api/overview")
+            self.assertEqual(status, 401)
+            status, _ = self.request("GET", "/api/overview", headers={"X-Dashboard-Token": "wrong"})
+            self.assertEqual(status, 401)
+            status, body = self.request("GET", "/api/overview", headers={"X-Dashboard-Token": token})
+            self.assertEqual(status, 200)
+            self.assertIn("accounts", json.loads(body))
+            origin = "http://127.0.0.1:%d" % self.port
+            status, _ = self.request(
+                "POST", "/api/run", {"target": "workbuddy", "action": "doctor"},
+                {"X-Dashboard-Request": "1", "X-Dashboard-Token": token, "Origin": origin},
+            )
+            self.assertEqual(status, 202)
+            status, _ = self.request(
+                "POST", "/api/run", {"target": "workbuddy", "action": "doctor"},
+                {"X-Dashboard-Request": "1", "X-Dashboard-Token": token,
+                 "Origin": "https://evil.example"},
+            )
+            self.assertEqual(status, 403)
+        # 静态页面在未认证时仍可加载（前端负责展示登录框）
+        status, body = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("auth-overlay", body)
+
 
 if __name__ == "__main__":
     unittest.main()

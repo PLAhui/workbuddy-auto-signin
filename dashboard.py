@@ -2,23 +2,28 @@
 """WorkBuddy Auto Signin · 本地 Web 控制台。
 
 给上游两个 CLI 脚本（signin.py / qoder_signin.py）包一层可视化界面。
-仅使用 Python 标准库，只监听 127.0.0.1，不改动上游脚本与登录凭据。
+仅使用 Python 标准库，不改动上游脚本与登录凭据。
 
 启动：
-    python3 dashboard.py                 # 默认 http://127.0.0.1:8765
-    python3 dashboard.py --port 9000     # 指定端口
+    python3 dashboard.py                              # 默认只监听 127.0.0.1:8765
+    python3 dashboard.py --host 0.0.0.0 --port 8765   # 允许 Tailscale / 局域网访问（自动启用令牌）
+    python3 dashboard.py --host 0.0.0.0 --token 自定义至少16位令牌
 
 安全边界：
     - 命令白名单 + 参数正则校验，绝不使用 shell=True
     - POST 需要同源 Origin 与 X-Dashboard-Request 头（防跨站 CSRF）
+    - 非回环监听强制启用访问令牌（X-Dashboard-Token / Bearer），令牌存 .dashboard_token（0600）
     - 所有输出经脱敏处理，不回显令牌、SendKey、Webhook 明文
     - 只允许修改 .env 中三个通知相关键，文件权限 0600
 """
 
 import argparse
+import hmac
 import json
 import os
 import re
+import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -35,6 +40,10 @@ SIGNIN_SCRIPT = ROOT / "signin.py"
 QODER_SCRIPT = ROOT / "qoder_signin.py"
 ENV_FILE = ROOT / ".env"
 HISTORY_FILE = ROOT / "dashboard_runs.jsonl"
+TOKEN_FILE = ROOT / ".dashboard_token"
+
+# 远程访问密码（仅非回环监听或显式 --token 时启用；None 表示本机免认证）
+AUTH_TOKEN = None
 
 MAX_BODY = 64 * 1024
 REQUEST_HEADER = "X-Dashboard-Request"
@@ -424,13 +433,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self):
+        if AUTH_TOKEN is None:
+            return True
+        supplied = self.headers.get("X-Dashboard-Token") or ""
+        if not supplied:
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        return hmac.compare_digest(supplied, AUTH_TOKEN)
+
     def _check_csrf(self):
         if self.headers.get(REQUEST_HEADER) != "1":
             return False
         origin = self.headers.get("Origin")
         if origin:
             parsed = urlparse(origin)
-            if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            host = (self.headers.get("Host") or "").strip()
+            self_host = host.rsplit(":", 1)[0].strip("[]") if host else ""
+            allowed = {"127.0.0.1", "localhost", "::1"}
+            if self_host:
+                allowed.add(self_host)
+            if parsed.hostname not in allowed:
                 return False
         return True
 
@@ -477,6 +501,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, target.read_bytes(), mime)
 
     def _api_get(self, path, query):
+        if not self._authorized():
+            return self._send(401, {"error": "需要访问令牌", "auth_required": True})
         if path == "/api/overview":
             return self._send(200, overview())
         if path == "/api/logs":
@@ -503,6 +529,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if not self._authorized():
+            return self._send(401, {"error": "需要访问令牌", "auth_required": True})
         if not self._check_csrf():
             return self._send(403, {"error": "CSRF 校验失败，请刷新页面重试"})
         try:
@@ -534,18 +562,67 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": redact(str(exc))})
 
 
+def local_addresses():
+    """列出本机所有 IPv4 地址（含 Tailscale / VPN 网卡），方便远程访问。"""
+    ips = []
+
+    def add(ip):
+        if ip and ip not in ips and not ip.startswith("127."):
+            ips.append(ip)
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    # gethostname() 不含 VPN 虚拟网卡（如 utun / Tailscale），补查系统网络接口
+    cmd = ["ipconfig"] if sys.platform == "win32" else ["ifconfig", "-a"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        pattern = (r"(?:\bIPv4 Address[^\n]*:\s*|\binet\s+(?:addr:)?)((?:\d{1,3}\.){3}\d{1,3})"
+                   if sys.platform == "win32"
+                   else r"\binet\s+(?:addr:)?((?:\d{1,3}\.){3}\d{1,3})")
+        for match in re.finditer(pattern, proc.stdout):
+            add(match.group(1))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ips
+
+
 def main(argv=None):
+    global AUTH_TOKEN
     parser = argparse.ArgumentParser(description="WorkBuddy Auto Signin 本地 Web 控制台")
-    parser.add_argument("--host", default="127.0.0.1", help="仅允许本机回环地址")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="监听地址：默认 127.0.0.1；远程访问可用 0.0.0.0（将强制启用令牌认证）")
     parser.add_argument("--port", type=int, default=8765, help="监听端口，默认 8765")
+    parser.add_argument("--token", default=None,
+                        help="自定义访问令牌（至少 16 字符）；非回环监听时若省略则自动生成")
     args = parser.parse_args(argv)
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        parser.error("出于安全考虑，控制台仅允许监听 127.0.0.1 / localhost")
     if not SIGNIN_SCRIPT.is_file() or not QODER_SCRIPT.is_file():
         parser.error("请在仓库根目录运行 dashboard.py（找不到 signin.py / qoder_signin.py）")
+
+    remote = args.host not in ("127.0.0.1", "localhost", "::1")
+    if remote or args.token:
+        generated = not args.token
+        token = args.token or secrets.token_urlsafe(24)
+        if len(token) < 16:
+            parser.error("访问令牌至少需要 16 个字符")
+        AUTH_TOKEN = token
+        if generated:
+            TOKEN_FILE.write_text(token + "\n", encoding="utf-8")
+            os.chmod(TOKEN_FILE, 0o600)
+        print("=" * 64)
+        print("远程访问已启用，访问令牌：%s" % token)
+        if generated:
+            print("令牌已保存到 %s（权限 0600），刷新页面只需输入一次" % TOKEN_FILE)
+        print("安全提醒：仅在 Tailscale / VPN / 可信局域网使用，勿直接暴露公网；建议配合 HTTPS 反向代理")
+        print("=" * 64)
+
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = "http://127.0.0.1:%d" % args.port
-    print("WorkBuddy Auto Signin 控制台已启动：%s" % url)
+    print("WorkBuddy Auto Signin 控制台已启动：http://127.0.0.1:%d" % args.port)
+    if remote:
+        for ip in local_addresses():
+            print("                          http://%s:%d" % (ip, args.port))
     print("按 Ctrl+C 停止")
     try:
         server.serve_forever()
