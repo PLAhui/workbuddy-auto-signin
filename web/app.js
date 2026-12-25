@@ -81,7 +81,8 @@
         <td>${row.credential_exists ? '<span class="badge badge-green">已缓存</span>' : '<span class="badge badge-amber">缺失</span>'}</td>
         <td><span class="${cls}">${esc(label)}</span>${row.last_run_at ? `<span class="report">${esc(row.last_run_at)}</span>` : ""}</td>
         <td>
-          ${row.active ? "" : `<button class="btn btn-sm" data-account-action="use" data-account="${esc(row.name)}" type="button">切换</button>`}
+          <button class="btn btn-sm" data-account-run="${esc(row.name)}" type="button">运行</button>
+          ${row.active ? "" : `<button class="btn btn-sm" data-account-action="use" data-account="${esc(row.name)}" type="button">设为当前</button>`}
           <button class="btn btn-sm btn-danger" data-account-action="unbind" data-account="${esc(row.name)}" type="button">解绑</button>
         </td>
       </tr>`;
@@ -199,7 +200,21 @@
     }
   }
 
+  function showNotice(title, report) {
+    const panel = $("result-panel");
+    panel.hidden = false;
+    $("result-body").innerHTML = `
+      <div class="result-meta"><span class="badge badge-blue">${esc(title)}</span></div>
+      <div class="result-report">${esc(report)}</div>`;
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
   document.addEventListener("click", async (ev) => {
+    const runBtn = ev.target.closest("button[data-account-run]");
+    if (runBtn) {
+      await runAction("workbuddy", "auto", runBtn.dataset.accountRun);
+      return;
+    }
     const actionBtn = ev.target.closest("button[data-action]");
     if (actionBtn) {
       actionBtn.disabled = true;
@@ -221,6 +236,16 @@
     if (!name) return alert("请输入账号名");
     await runAction("workbuddy", "bind", name, $("bind-force").checked);
     $("bind-name").value = "";
+  });
+  $("switch-prep-btn").addEventListener("click", async () => {
+    if (!confirm("将优雅关闭 WorkBuddy 客户端，并把当前登录凭据移走备份（不会删除、不会点退出登录）。\n\n完成后请在新打开的客户端登录下一个账号，再回来点「绑定当前登录」。\n\n继续吗？")) return;
+    const btn = $("switch-prep-btn");
+    btn.disabled = true;
+    try {
+      const data = await api("/api/switch-prep", { method: "POST", body: { reopen: true } });
+      showNotice("切换账号准备完成", data.report + "\n备份文件：" + data.backup);
+    } catch (err) { alert("切换准备失败：" + err.message); }
+    finally { btn.disabled = false; }
   });
   $("refresh-btn").addEventListener("click", refreshAll);
   $("refresh-schedule").addEventListener("click", refreshAll);

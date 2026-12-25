@@ -80,6 +80,32 @@ class DashboardUnitTests(unittest.TestCase):
         self.assertIn("exit_code", out)
         self.assertIsInstance(out.get("result"), dict)
 
+    def test_switch_prepare_moves_credential_to_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cred = Path(tmp) / "workbuddy-desktop.info"
+            cred.write_text("encrypted-placeholder", encoding="utf-8")
+            with mock.patch.object(dashboard, "_client_running", return_value=False), \
+                 mock.patch.object(dashboard, "_open_client", return_value=True), \
+                 mock.patch("signin.find_auth_file", return_value=(str(cred), [str(cred)])):
+                out = dashboard.switch_prepare(reopen=True)
+            self.assertTrue(out["ok"])
+            self.assertFalse(cred.exists(), "原凭据应已移走")
+            backup = Path(out["backup"])
+            self.assertTrue(backup.exists(), "备份文件应保留")
+            self.assertEqual(backup.read_text(encoding="utf-8"), "encrypted-placeholder")
+            self.assertIn("绑定当前登录", out["report"])
+
+    def test_switch_prepare_refuses_when_client_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cred = Path(tmp) / "workbuddy-desktop.info"
+            cred.write_text("encrypted-placeholder", encoding="utf-8")
+            with mock.patch.object(dashboard, "_client_running", return_value=True), \
+                 mock.patch.object(dashboard, "_quit_client", return_value=False), \
+                 mock.patch("signin.find_auth_file", return_value=(str(cred), [str(cred)])):
+                with self.assertRaises(RuntimeError):
+                    dashboard.switch_prepare()
+            self.assertTrue(cred.exists(), "客户端未退出时不得移动凭据")
+
 
 class DashboardHttpTests(unittest.TestCase):
     @classmethod

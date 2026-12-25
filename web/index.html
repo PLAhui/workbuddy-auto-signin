@@ -125,12 +125,13 @@
           <input id="bind-name" type="text" placeholder="账号名，如 work" maxlength="64" autocomplete="off">
           <label class="check"><input id="bind-force" type="checkbox"> 覆盖</label>
           <button class="btn btn-primary btn-sm" id="bind-btn" type="button">绑定当前登录</button>
+          <button class="btn btn-ghost btn-sm" id="switch-prep-btn" type="button" title="自动关闭客户端并移走旧凭据，避免点退出登录导致令牌被吊销">切换账号准备</button>
         </div>
       </div>
       <div id="accounts-box" class="table-wrap"><p class="muted">加载中…</p></div>
       <div class="callout">
         切号绑定时<strong>不要点客户端的「退出登录」</strong>——那会通知服务端吊销令牌，让刚绑定的快照立刻失效。
-        正确做法：完全关闭桌面端 → 移走/删除本地 <code>workbuddy-desktop.info</code>（5.13.1+ 在 <code>~/.workbuddy/auth/</code>）→ 重开客户端登录下一个账号后再绑定。
+        可直接点上方「切换账号准备」，自动关闭客户端并把旧凭据移走备份（不删除），再登录下一个账号后回来绑定。
       </div>
     </section>
 

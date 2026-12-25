@@ -346,6 +346,68 @@ class JobStore:
 JOBS = JobStore()
 
 
+def _client_running():
+    if sys.platform == "darwin":
+        proc = subprocess.run(
+            ["pgrep", "-f", "/Applications/WorkBuddy.app/Contents/MacOS/Electron"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return proc.returncode == 0
+    if sys.platform == "win32":
+        proc = subprocess.run(["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe"],
+                              capture_output=True, text=True, timeout=5)
+        return "WorkBuddy.exe" in proc.stdout
+    return False
+
+
+def _quit_client():
+    if sys.platform == "darwin":
+        subprocess.run(["osascript", "-e", 'tell application "WorkBuddy" to quit'],
+                       capture_output=True, text=True, timeout=15)
+    elif sys.platform == "win32":
+        subprocess.run(["taskkill", "/IM", "WorkBuddy.exe"],
+                       capture_output=True, text=True, timeout=15)
+    for _ in range(10):
+        time.sleep(0.5)
+        if not _client_running():
+            return True
+    return False
+
+
+def _open_client():
+    if sys.platform == "darwin":
+        subprocess.run(["open", "-a", "WorkBuddy"], capture_output=True, text=True, timeout=10)
+        return True
+    return False
+
+
+def switch_prepare(reopen=False):
+    """安全切号准备：优雅退出客户端并把登录凭据移走备份（不触发注销、不删除）。"""
+    import signin
+
+    path, _ = signin.find_auth_file()
+    if not path or not os.path.isfile(path):
+        raise ValueError("未找到当前登录凭据，请先在 WorkBuddy 客户端登录")
+    path = Path(path)
+    if _client_running() and not _quit_client():
+        raise RuntimeError("WorkBuddy 客户端仍在运行，请手动完全退出（macOS 按 Cmd+Q）后再试；不要点「退出登录」")
+    backup = path.with_name("%s.switch-%s.bak" % (
+        path.name, datetime.now().strftime("%Y%m%d-%H%M%S")))
+    os.replace(path, backup)
+    opened = _open_client() if reopen else False
+    return {
+        "ok": True,
+        "backup": str(backup),
+        "credential": str(path),
+        "reopened": opened,
+        "report": (
+            "已安全退出客户端并把旧凭据移走备份（未删除、未触发注销）。"
+            + ("客户端已重新打开，" if opened else "请重新打开 WorkBuddy 客户端，")
+            + "登录下一个账号后，回到本页在「账号管理」点「绑定当前登录」。"
+        ),
+    }
+
+
 def schedule_status():
     """只读探测系统定时任务，不修改任何系统配置。"""
     system = sys.platform
@@ -550,6 +612,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "不支持的命令：%s" % action})
                 job = JOBS.submit(target, action, account, force)
                 return self._send(202, {"job": job})
+            if parsed.path == "/api/switch-prep":
+                try:
+                    return self._send(200, switch_prepare(bool(body.get("reopen"))))
+                except RuntimeError as exc:
+                    return self._send(409, {"error": str(exc)})
             if parsed.path == "/api/config":
                 updates = body.get("updates")
                 if not isinstance(updates, dict) or not updates:
