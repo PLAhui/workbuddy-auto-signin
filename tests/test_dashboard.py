@@ -64,6 +64,16 @@ class DashboardUnitTests(unittest.TestCase):
             dashboard.run_cli("qoder", "auto --international")
         with self.assertRaises(ValueError):
             dashboard.run_cli("workbuddy", "use", account="../etc")
+        with self.assertRaises(ValueError):
+            dashboard.run_cli("workbuddy", "bind", account="current")
+        with self.assertRaises(ValueError):
+            dashboard.run_cli("workbuddy", "bind", account=".hidden")
+        # 中文账号名与上游 signin.py 一致，应当放行（mock 避免触碰真实账号清单）
+        fake = mock.Mock(returncode=0, stdout='{"result": "ACTIVE"}', stderr="")
+        with mock.patch.object(dashboard.subprocess, "run", return_value=fake) as patched:
+            out = dashboard.run_cli("workbuddy", "use", account="工作号")
+            self.assertEqual(out["exit_code"], 0)
+            self.assertIn("工作号", patched.call_args.args[0])
 
     def test_run_cli_doctor_is_offline(self):
         out = dashboard.run_cli("workbuddy", "doctor", timeout=30)

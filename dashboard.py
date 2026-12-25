@@ -38,7 +38,9 @@ HISTORY_FILE = ROOT / "dashboard_runs.jsonl"
 
 MAX_BODY = 64 * 1024
 REQUEST_HEADER = "X-Dashboard-Request"
-NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# 与上游 signin.py 的 ACCOUNT_NAME_RE 保持一致：1-32 字符，中英文/数字开头
+NAME_RE = re.compile(r"^[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._-]{0,31}$")
+RESERVED_ACCOUNT_NAMES = {"current", "client"}
 ACTION_RE = re.compile(r"^[a-z-]{1,32}$")
 
 WORKBUDDY_ACTIONS = {
@@ -232,8 +234,11 @@ def run_cli(target, action, account=None, force=False, timeout=600):
     else:
         raise ValueError("未知目标：%s" % target)
 
-    if account is not None and (not isinstance(account, str) or not NAME_RE.match(account)):
-        raise ValueError("账号名格式无效")
+    if account is not None:
+        if not isinstance(account, str) or not NAME_RE.fullmatch(account):
+            raise ValueError("账号名格式无效：1-32 字符，中英文或数字开头，可含点/下划线/短横线")
+        if account.lower() in RESERVED_ACCOUNT_NAMES:
+            raise ValueError("「%s」是保留名，请换一个账号名" % account)
 
     argv = [sys.executable, str(script), action]
     if target == "workbuddy":
