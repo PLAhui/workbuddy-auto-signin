@@ -25,6 +25,19 @@
 > [!TIP]
 > **⭐ 顺手点个 Star 再往下看**——签到接口是从桌面端逆向来的，腾讯改一版它就可能失效，修复都会第一时间推到这里。Star 一下，等哪天连签莫名其妙断了，你能一秒翻回这个仓库。
 
+## 🖥️ 本地 Web 控制台（本 fork 新增）
+
+在原有两个 CLI 脚本外加了一层零依赖的可视化面板，不改动 `signin.py` / `qoder_signin.py`，可直接与上游同步：
+
+```bash
+python3 dashboard.py                 # 打开 http://127.0.0.1:8765
+python3 dashboard.py --port 9000     # 自定义端口
+```
+
+功能：今日签到/积分概览、一键触发 WorkBuddy 与 Qoder 各类命令、多账号绑定/切换/解绑、脱敏运行日志时间线、通知配置（`.env` 权限 0600）、系统定时任务只读探测。
+
+安全边界：仅监听 `127.0.0.1`，命令白名单且不使用 shell，POST 需同源 CSRF 校验，输出脱敏且不回显令牌；运行 `python3 -m unittest tests.test_dashboard -v` 可验证（测试不触网、不读真实凭据）。
+
 ## 💖 赞助商
 
 > 想出现在这里？联系 [bytevian@qq.com](mailto:bytevian@qq.com)

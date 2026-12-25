@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WorkBuddy 签到控制台</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none"><rect width="32" height="32" rx="9" fill="url(#g)"/><path d="M9 17.2l4.6 4.6L23 11.8" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><defs><linearGradient id="g" x1="0" y1="0" x2="32" y2="32"><stop stop-color="#4F7CFF"/><stop offset="1" stop-color="#8B5CF6"/></linearGradient></defs></svg>
+        </div>
+        <div>
+          <h1>WorkBuddy 签到控制台</h1>
+          <p>本地可视化面板 · 直接调用仓库自带脚本</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="chip" id="env-chip">检测中…</span>
+        <button class="btn btn-ghost" id="refresh-btn" type="button">刷新数据</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="kpi-grid" aria-label="概览">
+      <div class="card kpi">
+        <div class="kpi-label">今日签到</div>
+        <div class="kpi-value" id="kpi-checkin">—</div>
+        <div class="kpi-sub" id="kpi-checkin-sub">等待读取日志</div>
+      </div>
+      <div class="card kpi">
+        <div class="kpi-label">今日获得积分</div>
+        <div class="kpi-value accent" id="kpi-credits">—</div>
+        <div class="kpi-sub" id="kpi-runs">—</div>
+      </div>
+      <div class="card kpi">
+        <div class="kpi-label">已绑定账号</div>
+        <div class="kpi-value" id="kpi-accounts">—</div>
+        <div class="kpi-sub" id="kpi-accounts-sub">—</div>
+      </div>
+      <div class="card kpi">
+        <div class="kpi-label">定时任务</div>
+        <div class="kpi-value small" id="kpi-schedule">—</div>
+        <div class="kpi-sub" id="kpi-schedule-sub">—</div>
+      </div>
+    </section>
+
+    <section class="card" id="result-panel" hidden>
+      <div class="card-head">
+        <h2>执行结果</h2>
+        <button class="btn btn-ghost btn-sm" id="close-result" type="button">收起</button>
+      </div>
+      <div id="result-body"></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>WorkBuddy 操作</h2>
+            <p class="muted">签到积分与成长中心奖励</p>
+          </div>
+          <span class="badge badge-blue">signin.py</span>
+        </div>
+        <div class="action-grid">
+          <button class="action primary" data-target="workbuddy" data-action="auto" type="button">
+            <strong>一键签到 + 成长中心</strong><span>auto · 推荐，幂等可重复执行</span>
+          </button>
+          <button class="action" data-target="workbuddy" data-action="growth" type="button">
+            <strong>仅成长中心</strong><span>growth · 礼物 / 任务 / 补签 / 兑换</span>
+          </button>
+          <button class="action" data-target="workbuddy" data-action="silent-poll" type="button">
+            <strong>补签轮询</strong><span>silent-poll · 未签才领，空跑静默</span>
+          </button>
+          <button class="action" data-target="workbuddy" data-action="status" type="button">
+            <strong>查询签到状态</strong><span>status · 只读，不领取</span>
+          </button>
+          <button class="action" data-target="workbuddy" data-action="doctor" type="button">
+            <strong>离线自检</strong><span>doctor · 不解密、不联网</span>
+          </button>
+          <button class="action" data-target="workbuddy" data-action="accounts" type="button">
+            <strong>刷新账号清单</strong><span>accounts · 只读</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Qoder 操作</h2>
+            <p class="muted">每日 100 Credits（UTC+8 10:00 刷新）</p>
+          </div>
+          <span class="badge badge-purple">qoder_signin.py</span>
+        </div>
+        <div class="action-grid">
+          <button class="action primary purple" data-target="qoder" data-action="auto" type="button">
+            <strong>领取今日 Credits</strong><span>auto · 仅符合活动资格账号可领</span>
+          </button>
+          <button class="action" data-target="qoder" data-action="status" type="button">
+            <strong>查询活动列表</strong><span>status · 只读，不领取</span>
+          </button>
+          <button class="action" data-target="qoder" data-action="doctor" type="button">
+            <strong>离线自检</strong><span>doctor · 检查登录态与设备组件</span>
+          </button>
+        </div>
+        <div class="callout">
+          Windows 国际版需使用 <code>python qoder_signin.py auto --international</code>；
+          macOS 首次解密可能弹出钥匙串授权，请选择「始终允许」。
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>账号管理</h2>
+          <p class="muted">登录桌面端后 bind 快照凭据；多账号按顺序轮转</p>
+        </div>
+        <div class="inline-form">
+          <input id="bind-name" type="text" placeholder="账号名，如 work" maxlength="64" autocomplete="off">
+          <label class="check"><input id="bind-force" type="checkbox"> 覆盖</label>
+          <button class="btn btn-primary btn-sm" id="bind-btn" type="button">绑定当前登录</button>
+        </div>
+      </div>
+      <div id="accounts-box" class="table-wrap"><p class="muted">加载中…</p></div>
+    </section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>运行日志</h2>
+            <p class="muted">来自 signin.log 与 qoder_signin.log（已脱敏）</p>
+          </div>
+          <select id="log-source" class="select" aria-label="日志来源">
+            <option value="all">全部来源</option>
+            <option value="workbuddy">WorkBuddy</option>
+            <option value="qoder">Qoder</option>
+          </select>
+        </div>
+        <div id="logs-box" class="timeline"><p class="muted">加载中…</p></div>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>通知配置</h2>
+              <p class="muted">写入 .env（权限 0600），留空则不修改</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label>Server酱 SendKey
+              <input id="cfg-sendkey" type="password" placeholder="留空保持不变" autocomplete="new-password">
+              <small id="hint-sendkey" class="muted"></small>
+            </label>
+            <label>飞书机器人 Webhook
+              <input id="cfg-webhook" type="password" placeholder="留空保持不变" autocomplete="new-password">
+              <small id="hint-webhook" class="muted"></small>
+            </label>
+            <label>飞书签名密钥
+              <input id="cfg-secret" type="password" placeholder="留空保持不变" autocomplete="new-password">
+              <small id="hint-secret" class="muted"></small>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button class="btn btn-primary" id="save-config" type="button">保存配置</button>
+            <button class="btn btn-ghost" id="clear-config" type="button">清空全部通知</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>定时任务</h2>
+              <p class="muted">只读探测系统计划任务</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="refresh-schedule" type="button">重新检测</button>
+          </div>
+          <div id="schedule-box" class="schedule-list"><p class="muted">加载中…</p></div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      基于 <a href="https://github.com/88lin/workbuddy-auto-signin" target="_blank" rel="noopener">88lin/workbuddy-auto-signin</a> ·
+      本地运行，仅监听 127.0.0.1 · 不显示或导出任何登录令牌
+    </footer>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
