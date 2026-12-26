@@ -231,6 +231,11 @@ class MakeupTests(unittest.TestCase):
         self.assertEqual(out["credits_gained"], 10)
         self.assertIn("领旅行礼物 +10", out["report"])
         self.assertIn("补登 2026-09-28 失败", out["report"])
+        self.assertEqual(len(out["growth_steps"]), 5)
+        gift = next(s for s in out["growth_steps"] if s["key"] == "travel_gift")
+        self.assertEqual((gift["status"], gift["credits"]), ("done", 10))
+        makeup = next(s for s in out["growth_steps"] if s["key"] == "makeup_redeem")
+        self.assertEqual(makeup["status"], "failed")
 
     def test_successful_signin_does_not_hide_makeup_failure(self):
         self.makeup_reply = 400, {"msg": "invalid request"}
@@ -479,6 +484,222 @@ class BuddyLifecycleTests(unittest.TestCase):
             _, out = self.run_growth()
         self.assertEqual(self.writes(), ["/buddy/open"])
         self.assertIn("派 Buddy 跳过", out["report"])
+
+
+class StepOnlyTests(unittest.TestCase):
+    """Web 单项执行：only 过滤后只走对应阶段，不触碰其余写接口。"""
+
+    def setUp(self):
+        signin._start_budget()
+        self.calls = []
+
+    def get(self, url, headers, *args, **kwargs):
+        self.calls.append(("GET", url))
+        if url.endswith("/buddy/travel/status"):
+            return response({"state": "arrived", "record_id": "r1"})
+        return 404, {}
+
+    def post(self, url, headers, payload=None, retry=False, *args, **kwargs):
+        self.calls.append(("POST", url))
+        if url.endswith("/buddy/travel/claim"):
+            return response({"reward_credit": 8})
+        return 404, {}
+
+    def run_only(self, *keys):
+        with patch.object(signin, "get", side_effect=self.get), \
+             patch.object(signin, "post", side_effect=self.post), \
+             patch.object(signin, "_fetch_remaining_credits", return_value=None), \
+             patch.object(signin, "_discover_campaign_codes", return_value=[]):
+            return signin.run_growth({}, "https://example.test", only=keys)
+
+    def paths(self):
+        return [url for _, url in self.calls]
+
+    def test_only_travel_gift_claims_without_other_writes(self):
+        _, out = self.run_only("travel_gift")
+        self.assertTrue(any(p.endswith("/buddy/travel/claim") for p in self.paths()))
+        for forbidden in ("/tasks", "/makeup-cards/use", "/lottery/draw", "/buddy/travel/depart"):
+            self.assertFalse(any(p.endswith(forbidden) for p in self.paths()), forbidden)
+        status = {s["key"]: s["status"] for s in out["growth_steps"]}
+        self.assertEqual(status["travel_gift"], "done")
+        self.assertEqual(status["travel_depart"], "idle")
+        self.assertEqual(status["tasks"], "idle")
+        self.assertEqual(status["lottery"], "idle")
+
+    def test_only_tasks_skips_growth_writes(self):
+        _, out = self.run_only("tasks")
+        self.assertTrue(any(p.endswith("/tasks") for p in self.paths()))
+        for forbidden in ("/buddy/travel/claim", "/makeup-cards/use",
+                          "/lottery/draw", "/buddy/travel/depart"):
+            self.assertFalse(any(p.endswith(forbidden) for p in self.paths()), forbidden)
+        status = {s["key"]: s["status"] for s in out["growth_steps"]}
+        self.assertEqual(status["travel_gift"], "idle")
+        self.assertEqual(status["tasks"], "idle")
+
+    def test_step_actions_registered_and_locked(self):
+        expected = {"step-checkin", "step-travel-depart", "step-travel-gift",
+                    "step-tasks", "step-makeup-redeem", "step-lottery"}
+        self.assertTrue(expected.issubset(set(signin.KNOWN_ACTIONS)))
+        self.assertTrue(expected.issubset(set(signin.RUN_LOCK_ACTIONS)))
+        self.assertEqual(signin._parse_argv(["step-tasks", "--account", "work"]),
+                         ("step-tasks", "work", None, False))
+
+
+class ProfileTests(unittest.TestCase):
+    def test_resolve_profile_plain_and_invalid_avatar(self):
+        s = {"account": {"nickname": "小明", "avatarUrl": "https://cdn.example.test/a.png"}}
+        self.assertEqual(signin.resolve_profile(s),
+                         {"nickname": "小明", "avatar_url": "https://cdn.example.test/a.png"})
+        bad = {"account": {"nickname": "A" * 100, "avatarUrl": "http://insecure.example.test/a.png"}}
+        self.assertEqual(signin.resolve_profile(bad), {"nickname": "", "avatar_url": ""})
+
+    def test_resolve_profile_decrypts_encrypted_nickname(self):
+        envelope = {"$wbEncrypted": 1, "envelope": "placeholder"}
+        s = {"account": {"nickname": envelope, "avatarUrl": "https://cdn.example.test/a.png"}}
+        with patch.object(signin, "_token_format", return_value="sym-v1"), \
+             patch.object(signin, "find_workbuddy_runtime", return_value="/fake/electron"), \
+             patch.object(signin, "_run_auth_helper", return_value={"text": "真实昵称"}) as helper:
+            out = signin.resolve_profile(s)
+        self.assertEqual(out["nickname"], "真实昵称")
+        self.assertEqual(helper.call_args.args[1]["operation"], "decrypt-text")
+
+    def test_resolve_profile_degrades_on_helper_error(self):
+        envelope = {"$wbEncrypted": 1, "envelope": "placeholder"}
+        s = {"account": {"nickname": envelope}}
+        with patch.object(signin, "_token_format", return_value="sym-v1"), \
+             patch.object(signin, "find_workbuddy_runtime", return_value="/fake/electron"), \
+             patch.object(signin, "_run_auth_helper", side_effect=signin.AuthError("RUNTIME_UNAVAILABLE")):
+            self.assertEqual(signin.resolve_profile(s), {"nickname": "", "avatar_url": ""})
+
+
+class CreditsTests(unittest.TestCase):
+    def setUp(self):
+        signin._start_budget()
+        self.summary = response({
+            "TotalCredits": "3227.05",
+            "Packages": [{"PackageCode": "PKG1"}],
+            "CreditGroups": [{"Kind": "benefit", "Name": "平台奖励积分", "CycleRemainCapacity": "2727.05"}],
+        })
+        self.packages = response({
+            "Accounts": [
+                {"CycleEndTime": "2027-01-10 00:00:00", "CycleCapacityRemainPrecise": "100",
+                 "PackageName": "赠送包", "AccountAttributes": [{"Key": "grantReason", "Value": "签到"}]},
+                {"CycleEndTime": "2026-12-31 00:16:15", "CycleCapacityRemainPrecise": "57",
+                 "PackageName": "赠送包", "AccountAttributes": [{"Key": "grantReason", "Value": "Buddy 加油站签到"}]},
+                {"CycleEndTime": "2020-01-01 00:00:00", "CycleCapacityRemainPrecise": "10",
+                 "PackageName": "已过期包"},
+                {"CycleEndTime": "2027-02-01 00:00:00", "CycleCapacityRemainPrecise": "0",
+                 "PackageName": "已用完包"},
+            ],
+        })
+
+    def post(self, url, headers, payload=None, retry=False, *args, **kwargs):
+        if url.endswith("/get-user-resource-summary"):
+            return self.summary
+        if url.endswith("/get-user-resource-free-packages"):
+            return self.packages
+        return 404, {}
+
+    def test_run_credits_returns_total_and_sorted_expiring(self):
+        with patch.object(signin, "post", side_effect=self.post):
+            code, out = signin.run_credits({}, "https://example.test")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["result"], "CREDITS")
+        self.assertEqual(out["total"], 3227.05)
+        self.assertEqual([e["remain"] for e in out["expiring"]], [57, 100])
+        self.assertEqual(out["expiring"][0]["expire_at"], "2026-12-31 00:16:15")
+        self.assertEqual(out["expiring"][0]["reason"], "Buddy 加油站签到")
+        self.assertIn("最近过期 57 积分", out["report"])
+
+
+class UsageTests(unittest.TestCase):
+    def setUp(self):
+        signin._start_budget()
+        self.calls = []
+
+    def post(self, url, headers, payload=None, retry=False, *args, **kwargs):
+        self.calls.append((url, headers, payload))
+        self.assertEqual(headers.get("Language"), "zh-CN")
+        rows = [
+            {"requestId": "r1", "credit": 0, "model": "hy4.1-flash-free",
+             "client": "WorkBuddy", "requestTime": "2026-12-25 19:28:00",
+             "inputTrunc": "免费问题"},
+            {"requestId": "r2", "credit": 10.17999997, "model": "hy4-flash",
+             "client": "WorkBuddy", "requestTime": "2026-12-23 23:08:00",
+             "inputTrunc": "做一份报告"},
+            {"requestId": "r3", "credit": 2.45, "model": "hy4-flash",
+             "client": "Web", "requestTime": "2026-12-23 23:45:00",
+             "inputTrunc": "继续任务"},
+            {"requestId": "r4", "credit": -1, "model": "hy4-flash",
+             "client": "WorkBuddy", "requestTime": "2026-12-24 10:00:00",
+             "inputTrunc": "异常负值"},
+        ]
+        return 200, {"code": 0, "data": {"total": 4, "data": rows}}
+
+    def test_run_usage_filters_free_requests_and_sorts_by_time(self):
+        with patch.object(signin, "post", side_effect=self.post), \
+             patch.dict(os.environ, {"WORKBUDDY_USAGE_DAYS": "7"}):
+            code, out = signin.run_usage({}, "https://example.test")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["result"], "USAGE")
+        self.assertEqual(out["days"], 7)
+        self.assertEqual(out["count"], 2)
+        self.assertEqual(out["spent"], 12.63)
+        self.assertEqual(out["total_requests"], 4)
+        self.assertEqual([r["request_id"] for r in out["rows"]], ["r3", "r2"])
+        self.assertEqual(out["rows"][0]["credit"], 2.45)
+        self.assertIn("近 7 天共 2 笔消耗，合计 12.63 积分", out["report"])
+        self.assertTrue(self.calls[0][2]["startTime"].endswith("00:00:00"))
+        self.assertTrue(self.calls[0][2]["endTime"].endswith("23:59:59"))
+
+    def test_model_pages_and_privacy(self):
+        with patch.object(signin, "post", side_effect=self.post):
+            data = signin._fetch_usage({}, "https://example.test", charged_only=False)
+        rows = {r["model"]: r for r in data["rows"]}
+        self.assertTrue(rows["hy4.1-flash-free"]["free_model"])
+        self.assertFalse(rows["hy4-flash"]["free_model"])
+        self.assertIsNone(data["rows"][1]["credit"])
+        self.assertNotIn("免费问题", str(data))
+        self.assertFalse(data["truncated"])
+
+    def test_model_usage_past_300_and_partial_failure(self):
+        def page(n):
+            return 200, {"code": 0, "data": {"total": 305, "data": [
+                {"requestId": str(i), "model": "m", "credit": 0.001, "subscribeType": "free"}
+                for i in range(100*n, min(305, 100*n+100))]}}
+        with patch.object(signin, "post", side_effect=[page(i) for i in range(4)]):
+            result = signin._fetch_usage({}, "https://example.test", charged_only=False)
+        self.assertEqual(len(result["rows"]), 305)
+        self.assertFalse(result["truncated"])
+        self.assertEqual(result["rows"][0]["credit"], 0.001)
+        self.assertFalse(result["rows"][0]["free_model"])
+        with patch.object(signin, "post", side_effect=[page(0), page(0), (503, {})]):
+            result = signin._fetch_usage({}, "https://example.test", charged_only=False)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["count"], 100)
+
+    def test_model_long_range_uses_disjoint_months(self):
+        from datetime import date, timedelta
+        with patch.object(signin, "post", side_effect=self.post):
+            result = signin._fetch_usage({}, "https://example.test", 90, False)
+        self.assertEqual(result["days"], 90)
+        self.assertEqual(len(self.calls), 3)
+        end = date.today()
+        for _, _, payload in self.calls:
+            self.assertEqual(payload["endTime"][:10], end.isoformat())
+            self.assertEqual(payload["startTime"][:10], (end-timedelta(days=29)).isoformat())
+            end -= timedelta(days=30)
+
+    def test_usage_days_clamped_and_api_error_handled(self):
+        with patch.object(signin, "post", side_effect=self.post), \
+             patch.dict(os.environ, {"WORKBUDDY_USAGE_DAYS": "999"}):
+            code, out = signin.run_usage({}, "https://example.test")
+        self.assertEqual(code, 0)
+        self.assertEqual(out["days"], signin.USAGE_MAX_DAYS)
+        with patch.object(signin, "post", return_value=(403, {"code": 10001})):
+            code, out = signin.run_usage({}, "https://example.test")
+        self.assertEqual(code, 1)
+        self.assertEqual(out["result"], "ERROR")
 
 
 if __name__ == "__main__":

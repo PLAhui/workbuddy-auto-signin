@@ -39,6 +39,26 @@ python3 dashboard.py --host 0.0.0.0 --token 自定义至少16位令牌
 
 功能：今日签到/积分概览、一键触发 WorkBuddy 与 Qoder 各类命令、多账号绑定/切换/解绑/单账号运行、脱敏运行日志时间线、通知配置（`.env` 权限 0600）、系统定时任务只读探测。
 
+### Mac mini 后台控制
+
+在 Mac mini 上可将 Web 控制台注册为用户级 `launchd` 服务。服务登录时启动并由 `KeepAlive` 保持运行；停止控制台不会停止独立的自动签到任务。以下命令在 Mac mini 的终端中执行：
+
+```bash
+# 启动已加载的 Web 控制台
+launchctl kickstart gui/$(id -u)/com.workbuddy.signin.dashboard
+
+# 停止并卸载 Web 控制台
+launchctl bootout gui/$(id -u)/com.workbuddy.signin.dashboard
+
+# 重新加载（例如此前已 bootout）
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.workbuddy.signin.dashboard.plist
+
+# 查看 Web 控制台和自动签到任务状态
+launchctl list | grep -E 'com.workbuddy.signin.dashboard|workbuddy-auto-signin'
+```
+
+Web 控制台当前监听 `8765` 端口。Mac mini 睡眠或关机时，控制台无法访问，定时任务也无法执行。
+
 多账号切号可用「切换账号准备」按钮一键优雅关闭客户端并把旧凭据移走备份（不删除、不触发「退出登录」），重开客户端登录下一个账号后再回来绑定即可；账号密码或扫码登录仍需本人在客户端完成。
 
 安全边界：命令白名单且不使用 shell，POST 需同源 CSRF 校验，远程访问强制令牌认证，输出脱敏且不回显令牌；运行 `python3 -m unittest tests.test_dashboard -v` 可验证（测试不触网、不读真实凭据）。
@@ -258,6 +278,24 @@ cp workbuddy-auto-signin.plist.example ~/Library/LaunchAgents/workbuddy-auto-sig
 launchctl bootout gui/$(id -u)/workbuddy-auto-signin 2>/dev/null
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/workbuddy-auto-signin.plist
 ```
+
+**启动、立即触发与停止**：
+
+```bash
+# 重新加载定时签到任务（任务未加载时）
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/workbuddy-auto-signin.plist
+
+# 立即触发一轮签到（定时规则仍保留）
+launchctl kickstart -k gui/$(id -u)/workbuddy-auto-signin
+
+# 停止并卸载定时签到任务
+launchctl bootout gui/$(id -u)/workbuddy-auto-signin
+
+# 查看任务状态
+launchctl list | grep workbuddy-auto-signin
+```
+
+`kickstart` 用于现在立即跑一轮；要暂停后续定时触发，执行 `bootout`。恢复时用 `bootstrap` 重新加载 plist。重新加载会按 plist 中的 `RunAtLoad` / 日历 / 间隔规则触发任务。
 
 **查看日志**：正常输出在 `/tmp/workbuddy-auto-signin.out`；跑不起来时先看 `/tmp/workbuddy-auto-signin.err`（Python 报错、权限拒绝都在那儿）。
 

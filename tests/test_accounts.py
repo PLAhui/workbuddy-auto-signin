@@ -201,6 +201,61 @@ class BindTests(AccountTestCase):
                     signin.bind_account("work", source=str(path))
 
 
+class AutoBindTests(AccountTestCase):
+    """不填账号名时按凭据自动识别：昵称 → 解密昵称 → uid 前缀；同 uid 已绑定则更新。"""
+
+    def test_auto_bind_uses_plaintext_nickname(self):
+        session = credential(uid=UID_A, token="token-a")
+        session["account"]["nickname"] = "毛豆 一号"
+        out = self.bind(None, session)
+        self.assertEqual(out["account"], "毛豆-一号")
+        self.assertFalse(out["updated"])
+        self.assertIn("已绑定账号「毛豆-一号」", out["report"])
+        self.assertEqual(signin.find_account("毛豆-一号")["uid"], UID_A)
+
+    def test_auto_bind_falls_back_to_uid_prefix(self):
+        out = self.bind(None, credential(uid=UID_A, token="token-a"))
+        self.assertEqual(out["account"], "账号-aaaa1111")
+        self.assertIn("已绑定账号「账号-aaaa1111」", out["report"])
+
+    def test_auto_bind_updates_existing_account_for_same_uid(self):
+        self.bind("我叫毛豆", credential(uid=UID_A, token="token-a"))
+        self.write_client(credential(uid=UID_A, token="token-new"))
+        out = signin.bind_account(None)
+        self.assertEqual(out["account"], "我叫毛豆")
+        self.assertTrue(out["updated"])
+        self.assertIn("已更新账号「我叫毛豆」的凭据", out["report"])
+        registry = signin.load_registry()
+        self.assertEqual([a["name"] for a in registry["accounts"]], ["我叫毛豆"])
+        stored = Path(signin.credential_path(registry["accounts"][0]))
+        self.assertIn("token-new", stored.read_text(encoding="utf-8"))
+
+    def test_auto_bind_appends_suffix_when_nickname_taken_by_other_identity(self):
+        self.bind("毛豆", credential(uid=UID_A, token="token-a"))
+        session = credential(uid=UID_B, token="token-b")
+        session["account"]["nickname"] = "毛豆"
+        out = self.bind(None, session)
+        self.assertEqual(out["account"], "毛豆-2")
+        self.assertEqual(signin.find_account("毛豆-2")["uid"], UID_B)
+        self.assertEqual(signin.find_account("毛豆")["uid"], UID_A)
+
+    def test_auto_bind_decrypts_encrypted_nickname(self):
+        session = credential(uid=UID_A, token="token-a")
+        session["account"]["nickname"] = envelope_token()
+        with patch.object(signin, "find_workbuddy_runtime", return_value="/fake/Electron"), \
+                patch.object(signin, "_run_auth_helper", return_value={"text": "滋钦 惠"}):
+            out = self.bind(None, session)
+        self.assertEqual(out["account"], "滋钦-惠")
+
+    def test_auto_bind_falls_back_when_nickname_decryption_fails(self):
+        session = credential(uid=UID_A, token="token-a")
+        session["account"]["nickname"] = envelope_token()
+        with patch.object(signin, "find_workbuddy_runtime",
+                          side_effect=signin.AuthError("RUNTIME_NOT_FOUND")):
+            out = self.bind(None, session)
+        self.assertEqual(out["account"], "账号-aaaa1111")
+
+
 class BindTransactionTests(AccountTestCase):
     def test_metadata_outside_registry_limits_is_rejected_before_first_write(self):
         sessions = [credential(uid="u" * 257),
@@ -1479,10 +1534,22 @@ class CommandLineTests(AccountTestCase):
 
     def test_bad_arguments_are_reported_not_raised(self):
         with patch.object(signin, "emit") as emit:
-            self.assertEqual(signin.main(["bind"]), 1)
+            self.assertEqual(signin.main(["use"]), 1)
             self.assertEqual(emit.call_args.args[0]["result"], "ERROR")
             self.assertEqual(signin.main(["--nope"]), 2)
             self.assertEqual(emit.call_args.args[0]["result"], "ERROR")
+
+    def test_bind_without_name_uses_credential_identity(self):
+        stdout = io.StringIO()
+        with patch("sys.stdout", stdout):
+            self.assertEqual(signin.main(["bind"]), 0)
+            self.assertEqual(signin.main(["bind", "--from", str(self.client_file)]), 0)
+        text = stdout.getvalue()
+        self.assertIn('"result": "BOUND"', text)
+        self.assertIn("账号-aaaa1111", text)
+        self.assertNotIn("token-a", text)
+        self.assertEqual([a["name"] for a in signin.load_registry()["accounts"]],
+                         ["账号-aaaa1111"])
 
     def test_missing_auth_override_keeps_the_actionable_diagnostic(self):
         self.client_file.unlink()

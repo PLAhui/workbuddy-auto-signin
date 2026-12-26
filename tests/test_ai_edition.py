@@ -219,13 +219,32 @@ class RuntimeDiscoveryTests(unittest.TestCase):
             with patch.dict(os.environ, {"WORKBUDDY_EXE": exe}):
                 self.assertEqual(signin.find_workbuddy_runtime(signin.EDITION_AI), os.path.abspath(exe))
 
-    def test_macos_ai_has_no_implicit_runtime(self):
+    def test_macos_ai_uses_ai_bundle_and_never_borrows_domestic(self):
+        def mac_runtime(bundle):
+            if bundle.endswith("WorkBuddy AI.app"):
+                return "/Applications/WorkBuddy AI.app/Contents/MacOS/Electron"
+            if bundle.endswith("WorkBuddy.app"):
+                return "/Applications/WorkBuddy.app/Contents/MacOS/Electron"
+            return None
+
         with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"WORKBUDDY_EXE": ""}), \
-                patch.object(signin, "_mac_runtime", return_value="/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy"), \
+                patch.object(signin, "_mac_runtime", side_effect=mac_runtime), \
                 patch("os.path.isfile", return_value=True), patch("os.access", return_value=True):
-            with self.assertRaises(signin.AuthError):
+            self.assertIn("WorkBuddy AI.app", signin.find_workbuddy_runtime(signin.EDITION_AI))
+            cn = signin.find_workbuddy_runtime(signin.EDITION_CN)
+            self.assertIn("WorkBuddy.app", cn)
+            self.assertNotIn("AI.app", cn)
+        # 只有国内版客户端时，AI 版必须如实报 RUNTIME_NOT_FOUND，而不是借国内版运行时
+        def cn_only(bundle):
+            return "/Applications/WorkBuddy.app/Contents/MacOS/Electron" if bundle.endswith("WorkBuddy.app") else None
+
+        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"WORKBUDDY_EXE": ""}), \
+                patch.object(signin, "_mac_runtime", side_effect=cn_only), \
+                patch("os.path.isfile", return_value=True), patch("os.access", return_value=True):
+            with self.assertRaises(signin.AuthError) as caught:
                 signin.find_workbuddy_runtime(signin.EDITION_AI)
-            self.assertIn("WorkBuddy", signin.find_workbuddy_runtime(signin.EDITION_CN))
+            self.assertEqual(caught.exception.reason, "RUNTIME_NOT_FOUND")
+            self.assertIn("WorkBuddy.app", signin.find_workbuddy_runtime(signin.EDITION_CN))
 
 
 if __name__ == "__main__":

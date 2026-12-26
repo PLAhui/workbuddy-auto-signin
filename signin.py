@@ -73,7 +73,7 @@ import urllib.request
 import urllib.parse
 import uuid
 from contextlib import closing, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 MINIPROGRAM_HEADERS = {"X-Client-Platform": "miniprogram"}
@@ -222,7 +222,7 @@ function nativeStorage() {
     return storage;
   } catch (_) { failure('RUNTIME_UNAVAILABLE'); }
 }
-function decrypt(envelope) {
+function decrypt(envelope, textMode) {
   let payload;
   try { payload = JSON.parse(nativeStorage().loggerGet()); }
   catch (_) { failure('RUNTIME_UNAVAILABLE'); }
@@ -252,10 +252,13 @@ function decrypt(envelope) {
       cipher.setAAD(aad); cipher.setAuthTag(envelope.tag);
       plaintext = Buffer.concat([cipher.update(envelope.ciphertext), cipher.final()]);
     } catch (_) { failure('DECRYPT_FAILED'); }
-    const token = utf8(plaintext);
-    if (!token.length || token.length > 32768 || !/^[A-Za-z0-9._~+\/-]+=*$/.test(token))
+    const value = utf8(plaintext);
+    if (textMode) {
+      if (!value.length || value.length > 256 || /[\x00-\x1f\x7f]/.test(value)) failure('INVALID_FORMAT');
+    } else if (!value.length || value.length > 32768 || !/^[A-Za-z0-9._~+\/-]+=*$/.test(value)) {
       failure('INVALID_FORMAT');
-    return token;
+    }
+    return value;
   } finally {
     if (key) key.fill(0);
     if (plaintext) plaintext.fill(0);
@@ -280,7 +283,9 @@ process.stdin.on('end', () => {
       if (!crypto.getCiphers().includes('aes-256-gcm')) failure('RUNTIME_UNAVAILABLE');
       reply({ok: true, electron: process.versions.electron || 'unknown'});
     } else if (request.operation === 'decrypt') {
-      reply({ok: true, accessToken: decrypt(decode(request.value))});
+      reply({ok: true, accessToken: decrypt(decode(request.value), false)});
+    } else if (request.operation === 'decrypt-text') {
+      reply({ok: true, text: decrypt(decode(request.value), true)});
     } else failure('HELPER_PROTOCOL');
   } catch (e) {
     const reasons = ['INVALID_FORMAT','UNSUPPORTED_ENVELOPE','RUNTIME_UNAVAILABLE',
@@ -577,7 +582,8 @@ def find_workbuddy_runtime(edition=EDITION_CN):
     """找与凭据同版本的客户端运行时。WORKBUDDY_EXE 显式指定时始终优先。
 
     国内版与 AI 版互不回退：另一版客户端解不开这份信封（只会得到 KEY_MISMATCH），
-    找不到时如实报告 RUNTIME_NOT_FOUND 更容易排查。macOS 暂只支持国内版的 WorkBuddy.app。
+    找不到时如实报告 RUNTIME_NOT_FOUND 更容易排查。macOS 分别查找国内版
+    /Applications/WorkBuddy.app 与 AI 版 /Applications/WorkBuddy AI.app（含用户级 Applications）。
     """
     override = os.environ.get("WORKBUDDY_EXE")
     if override:
@@ -594,8 +600,9 @@ def find_workbuddy_runtime(edition=EDITION_CN):
         for name in ("ProgramFiles", "ProgramFiles(x86)"):
             if os.environ.get(name):
                 candidates.append(os.path.join(os.environ[name], folder, exe))
-    elif sys.platform == "darwin" and edition == EDITION_CN:
-        candidates = [_mac_runtime(os.path.join(root, "WorkBuddy.app"))
+    elif sys.platform == "darwin":
+        bundle = "WorkBuddy.app" if edition == EDITION_CN else "WorkBuddy AI.app"
+        candidates = [_mac_runtime(os.path.join(root, bundle))
                       for root in ("/Applications", os.path.join(home, "Applications"))]
     elif sys.platform == "linux" and edition == EDITION_CN:
         candidates.append("/opt/WorkBuddy/workbuddy")
@@ -676,6 +683,11 @@ def _run_auth_helper(exe, request):
         if request["operation"] == "decrypt":
             if set(reply) != {"version", "ok", "accessToken"} or not _valid_token(reply.get("accessToken")):
                 raise AuthError("HELPER_PROTOCOL")
+        elif request["operation"] == "decrypt-text":
+            text = reply.get("text")
+            if (set(reply) != {"version", "ok", "text"} or not isinstance(text, str)
+                    or not 0 < len(text) <= 256 or re.search(r"[\x00-\x1f\x7f]", text)):
+                raise AuthError("HELPER_PROTOCOL")
         elif (set(reply) != {"version", "ok", "electron"} or not isinstance(reply.get("electron"), str)
               or re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", reply["electron"]) is None):
             raise AuthError("HELPER_PROTOCOL")
@@ -701,6 +713,33 @@ def resolve_session(session):
                                  {"operation": "decrypt", "value": token})["accessToken"]
     _sensitive_values.add(token)
     return dict(session, auth=dict(session["auth"], accessToken=token))
+
+
+def resolve_profile(session):
+    """提取账号展示资料（真实昵称 + 头像）；解密失败静默降级，不影响签到。"""
+    account = session.get("account") or {}
+    avatar = account.get("avatarUrl")
+    if not isinstance(avatar, str) or len(avatar) > 1024 or re.search(r"[\x00-\x1f\x7f]", avatar):
+        avatar = ""
+    else:
+        parsed = urllib.parse.urlsplit(avatar)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            avatar = ""
+    nickname = account.get("nickname")
+    text = ""
+    if isinstance(nickname, str) and 0 < len(nickname) <= 64 and not re.search(r"[\x00-\x1f\x7f]", nickname):
+        text = nickname
+    elif isinstance(nickname, dict):
+        try:
+            if _token_format(nickname) == "sym-v1":
+                runtime = find_workbuddy_runtime(_session_edition(session))
+                text = _run_auth_helper(runtime, {"operation": "decrypt-text",
+                                                  "value": nickname})["text"]
+        except (AuthError, OSError, ValueError, KeyError):
+            text = ""
+    if text and (len(text) > 64 or re.search(r"[\x00-\x1f\x7f]", text)):
+        text = ""
+    return {"nickname": text, "avatar_url": avatar}
 
 
 def run_doctor(session):
@@ -921,6 +960,53 @@ def _empty_registry():
 
 def _valid_account_name(name):
     return isinstance(name, str) and ACCOUNT_NAME_RE.fullmatch(name) is not None
+
+
+def _account_name_candidate(text):
+    """把昵称清洗成合法账号名：非法字符换成短横线，首尾符号去掉，截到 32 字符。"""
+    if not isinstance(text, str):
+        return ""
+    cleaned = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff._-]+", "-", text.strip())
+    cleaned = cleaned.strip("._-")[:32].rstrip("._-")
+    if not _valid_account_name(cleaned) or cleaned.lower() in RESERVED_ACCOUNT_NAMES:
+        return ""
+    return cleaned
+
+
+def _auto_account_name(session, registry):
+    """从凭据内容推导账号名：优先昵称（加密时尝试解密），最后退回 uid 前缀。
+
+    只在显式没给账号名时调用；结果保证不与清单里已有账号重名（重名时加 -2/-3 后缀）。
+    """
+    account = session.get("account") or {}
+    candidates = []
+    nickname = account.get("nickname")
+    if isinstance(nickname, str):
+        candidates.append(nickname)
+    elif isinstance(nickname, dict):
+        try:
+            if _token_format(nickname) == "sym-v1":
+                runtime = find_workbuddy_runtime(_session_edition(session))
+                candidates.append(_run_auth_helper(runtime, {
+                    "operation": "decrypt-text", "value": nickname})["text"])
+        except (AuthError, OSError, ValueError, KeyError):
+            pass
+    uid = account.get("uid") or ""
+    if uid:
+        candidates.append("账号-" + uid[:8])
+    taken = {a["name"].lower() for a in registry["accounts"]}
+    for raw in candidates:
+        base = _account_name_candidate(raw)
+        if not base:
+            continue
+        if base.lower() not in taken:
+            return base
+        for n in range(2, 100):
+            suffix = "-%d" % n
+            candidate = base[:32 - len(suffix)].rstrip("._-") + suffix
+            if candidate.lower() not in taken:
+                return candidate
+    raise AccountsError("ERROR", "无法从凭据识别账号名，请手动指定账号名")
 
 
 def _atomic_write(path, data, mode=0o600):
@@ -1235,14 +1321,20 @@ def _session_expired(session):
     return None
 
 
-def bind_account(name, source=None, force=False):
-    """把一份登录凭据绑定为账号快照；返回可汇报的摘要（绝不含令牌）。"""
-    if not _valid_account_name(name):
-        raise AccountsError("ERROR", "账号名无效：只能用中英文、数字、点、下划线、短横线，"
-                                     "1-32 个字符，且不能以符号开头")
-    if name.lower() in RESERVED_ACCOUNT_NAMES:
-        raise AccountsError("ERROR", "「%s」是保留名：--account current/client 已经表示客户端"
-                                     "当前登录，请换一个账号名" % name)
+def bind_account(name=None, source=None, force=False):
+    """把一份登录凭据绑定为账号快照；返回可汇报的摘要（绝不含令牌）。
+
+    name 为 None 时自动识别：凭据里的 uid 已绑定过就直接更新那个账号的凭据快照，
+    否则用昵称（加密时尝试解密）或 uid 前缀生成账号名后绑定。
+    """
+    auto = name is None
+    if not auto:
+        if not _valid_account_name(name):
+            raise AccountsError("ERROR", "账号名无效：只能用中英文、数字、点、下划线、短横线，"
+                                         "1-32 个字符，且不能以符号开头")
+        if name.lower() in RESERVED_ACCOUNT_NAMES:
+            raise AccountsError("ERROR", "「%s」是保留名：--account current/client 已经表示客户端"
+                                         "当前登录，请换一个账号名" % name)
     if source is not None and not os.fspath(source).strip():
         raise AccountsError("ERROR", "--from 的凭据文件路径不能为空")
     path = source if source is not None else find_auth_file()[0]
@@ -1267,12 +1359,21 @@ def bind_account(name, source=None, force=False):
 
     uid = session["account"]["uid"]
     endpoint = session_endpoint(session)
-    credential = _credential_filename(name)
-    target = os.path.join(accounts_dir(), credential)
-    target_key = os.path.normcase(os.path.abspath(target))
     cleanup_path = None
+    updated = False
     with _registry_lock():
         registry = load_registry()
+        if auto:
+            existing = next((a for a in registry["accounts"] if a["uid"] == uid), None)
+            if existing is not None:
+                # 同一登录身份已绑定过：直接把凭据快照更新到这个账号名下，不新建别名。
+                name = existing["name"]
+                updated = True
+            else:
+                name = _auto_account_name(session, registry)
+        credential = _credential_filename(name)
+        target = os.path.join(accounts_dir(), credential)
+        target_key = os.path.normcase(os.path.abspath(target))
         previous = None
         uid_owner = None
         case_variant = None
@@ -1293,7 +1394,7 @@ def bind_account(name, source=None, force=False):
             raise AccountsError("ERROR", "该登录身份（uid %s）已绑定为「%s」，不能覆盖「%s」"
                                 "（uid %s）。请先核对账号和凭据来源"
                                 % (_uid_hint(uid), uid_owner, name, _uid_hint(previous["uid"])))
-        if not force:
+        if not auto and not force:
             if previous:
                 raise AccountsError("ERROR", "账号「%s」已绑定；要更新凭据请加 --force" % name)
             if case_variant:
@@ -1344,12 +1445,16 @@ def bind_account(name, source=None, force=False):
             except OSError:
                 cleanup_path = stale
 
+    if updated:
+        report = "已更新账号「%s」的凭据（uid %s），当前共 %d 个账号" % (
+            name, _uid_hint(uid) or "-", len(accounts))
+    else:
+        report = "已绑定账号「%s」（uid %s），当前共 %d 个账号%s" % (
+            name, _uid_hint(uid) or "-", len(accounts),
+            "；当前账号是「%s」" % registry["active"] if registry["active"] else "")
     out = {"account": name, "uid": _uid_hint(uid), "endpoint": endpoint,
-           "credential": target,
-           "active": registry["active"],
-           "report": "已绑定账号「%s」（uid %s），当前共 %d 个账号%s" % (
-               name, _uid_hint(uid) or "-", len(accounts),
-               "；当前账号是「%s」" % registry["active"] if registry["active"] else "")}
+           "credential": target, "active": registry["active"], "updated": updated,
+           "report": report}
     if cleanup_path:
         out.update(needs_attention=True, credential_cleanup_path=cleanup_path)
         out["report"] += "；绑定已更新，但旧凭据未能删除，请解除文件占用后删除：%s" % cleanup_path
@@ -1436,15 +1541,23 @@ def list_accounts():
     registry = load_registry()
     rows = []
     for entry in registry["accounts"]:
+        path = credential_path(entry)
+        profile = {"nickname": "", "avatar_url": ""}
+        if os.path.isfile(path):
+            try:
+                profile = resolve_profile(load_session(path))
+            except (AuthError, OSError, ValueError):
+                pass
         rows.append({
             "name": entry["name"],
             "uid": _uid_hint(entry["uid"]),
             "endpoint": entry["endpoint"],
             "active": entry["name"] == registry.get("active"),
-            "credential_exists": os.path.exists(credential_path(entry)),
-            "expires_at": _credential_expiry_text(credential_path(entry)),
+            "credential_exists": os.path.isfile(path),
+            "expires_at": _credential_expiry_text(path),
             "last_run_at": entry["last_run_at"],
             "last_result": entry["last_result"],
+            **profile,
         })
     if rows:
         report = "已绑定 %d 个账号：%s" % (len(rows), "，".join(
@@ -2155,6 +2268,8 @@ def emit(out, action):
     if _config_warning and isinstance(out, dict):
         out = dict(out, config_warning=_config_warning)
     out = _redact_output(out)
+    if isinstance(out, dict):
+        out.setdefault("time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     if isinstance(out, dict) and action in ("auto", "silent"):
         warnings = [
             warning for warning in (
@@ -2311,11 +2426,262 @@ def _fetch_remaining_credits(headers, endpoint):
     return None
 
 
-def run_growth(headers, endpoint):
+def _parse_expire_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _fetch_credit_details(headers, endpoint):
+    """只读查询积分总额与未过期的赠送积分包（按过期时间升序）。"""
+    if _budget_left() <= 0:
+        return None
+    try:
+        code, body = post(endpoint + "/billing/meter/get-user-resource-summary", headers, {})
+        if not (200 <= code < 300 and _api_success(code, body)):
+            return None
+        total = _format_credit_balance(dig(body, "TotalCredits"))
+        groups = []
+        raw_groups = dig(body, "CreditGroups")
+        if isinstance(raw_groups, list):
+            for g in raw_groups:
+                if isinstance(g, dict):
+                    groups.append({
+                        "kind": str(g.get("Kind") or ""),
+                        "name": str(g.get("Name") or ""),
+                        "remain": _format_credit_balance(g.get("CycleRemainCapacity")),
+                    })
+        codes = [p.get("PackageCode") for p in (dig(body, "Packages") or [])
+                 if isinstance(p, dict) and isinstance(p.get("PackageCode"), str)]
+        expiring = []
+        if codes:
+            c2, b2 = post(endpoint + "/billing/meter/get-user-resource-free-packages",
+                          headers, {"PackageCodes": codes, "PageNumber": 1, "PageSize": 100})
+            if 200 <= c2 < 300 and _api_success(c2, b2):
+                accounts = dig(b2, "Accounts") or []
+                if isinstance(accounts, list):
+                    for a in accounts:
+                        if not isinstance(a, dict):
+                            continue
+                        remain = _format_credit_balance(
+                            a.get("CycleCapacityRemainPrecise") or a.get("CycleCapacityRemain")
+                            or a.get("CapacityRemain"))
+                        if remain is None or remain <= 0:
+                            continue
+                        expire_text = str(a.get("CycleEndTime") or a.get("ExpiredTime") or "")
+                        expires = _parse_expire_time(expire_text)
+                        if expires is None or expires <= datetime.now():
+                            continue
+                        reason = ""
+                        attrs = a.get("AccountAttributes")
+                        if isinstance(attrs, list):
+                            for attr in attrs:
+                                if isinstance(attr, dict) and attr.get("Key") == "grantReason":
+                                    reason = str(attr.get("Value") or "")
+                                    break
+                        expiring.append({
+                            "expire_at": expire_text,
+                            "remain": remain,
+                            "name": str(a.get("PackageName") or ""),
+                            "reason": reason,
+                            "_ts": expires,
+                        })
+            expiring.sort(key=lambda x: x["_ts"])
+            for item in expiring:
+                item.pop("_ts", None)
+        return {"total": total, "groups": groups, "expiring": expiring}
+    except Exception:
+        return None
+
+
+def run_credits(headers, endpoint):
+    """只读查询积分余额与最近过期积分，不触发任何领取。"""
+    details = _fetch_credit_details(headers, endpoint)
+    if details is None:
+        return 1, {"result": "ERROR", "report": "积分查询失败或服务暂不支持"}
+    total = str(details["total"]) if details["total"] is not None else "未知"
+    expiring = details["expiring"]
+    if expiring:
+        first = expiring[0]
+        report = "当前积分 %s；最近过期 %s 积分（%s）" % (
+            total, first["remain"], first["expire_at"])
+    else:
+        report = "当前积分 %s；暂无即将过期的积分" % total
+    return 0, {"result": "CREDITS", "report": report, **details}
+
+
+# 积分消耗明细：客户端「积分与用量」页用的是同一个只读接口。
+# 接口按请求维度分页，里面混有大量 0 消耗的免费模型调用；默认只保留真正扣分的记录。
+USAGE_MAX_DAYS = 180
+USAGE_PAGE_SIZE = 100
+USAGE_MAX_PAGES = 50
+USAGE_MAX_ROWS = 300
+
+
+def _usage_options():
+    """从环境变量读取只读消耗查询参数，并做边界约束。"""
+    try:
+        days = int(os.environ.get("WORKBUDDY_USAGE_DAYS") or 30)
+    except ValueError:
+        days = 30
+    days = max(1, min(USAGE_MAX_DAYS, days))
+    show_all = str(os.environ.get("WORKBUDDY_USAGE_ALL") or "").strip().lower() in (
+        "1", "true", "yes")
+    return days, not show_all
+
+
+def _clean_credit(value):
+    try:
+        num = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num) or num <= 0:
+        return 0.0
+    return round(num, 2)
+
+
+def _fetch_usage(headers, endpoint, days=30, charged_only=True):
+    """长周期分段读取，避免服务端对过长的查询范围返回空列表。"""
+    today = date.today()
+    result = None
+    for offset in range(0, days, 30):
+        part = _usage_window(headers, endpoint, min(30, days-offset), charged_only,
+                             today - timedelta(days=offset))
+        if part is None:
+            if result is None:
+                return None
+            result["truncated"] = True
+            break
+        if result is None:
+            result = part
+            result["days"] = days
+            continue
+        for field in ("count", "pages", "total_requests"):
+            result[field] += part[field]
+        result["spent"] = round(result["spent"] + part["spent"], 2)
+        result["rows"].extend(part["rows"])
+        result["truncated"] |= part["truncated"]
+        if charged_only and len(result["rows"]) > USAGE_MAX_ROWS:
+            result["truncated"] = True
+            del result["rows"][USAGE_MAX_ROWS:]
+    return result
+
+
+def _usage_window(headers, endpoint, days, charged_only, end_date):
+    if _budget_left() <= 0:
+        return None
+    req_headers = dict(headers)
+    req_headers["Language"] = "zh-CN"
+    start_date = end_date - timedelta(days=days - 1)
+    start_time = "%s 00:00:00" % start_date.strftime("%Y-%m-%d")
+    end_time = "%s 23:59:59" % end_date.strftime("%Y-%m-%d")
+    rows = []
+    total_requests = 0
+    pages_read = 0
+    complete = False
+    seen = set()
+    for page in range(1, USAGE_MAX_PAGES + 1):
+        if _budget_left() <= 1:
+            break
+        payload = {"startTime": start_time, "endTime": end_time,
+                   "pageNum": page, "pageSize": USAGE_PAGE_SIZE}
+        code, body = post(endpoint + "/billing/meter/get-user-request-usage",
+                          req_headers, payload)
+        if not (200 <= code < 300 and _api_success(code, body)):
+            if not rows:
+                return None
+            break
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            break
+        batch = data["data"]
+        total_requests = int(data.get("total") or total_requests or 0)
+        pages_read = page
+        for index, item in enumerate(batch):
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("requestId") or "") or (page, index)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                amount = float(item.get("credit"))
+            except (ValueError, TypeError):
+                amount = -1
+            valid = math.isfinite(amount) and amount >= 0
+            if charged_only and (not valid or amount == 0):
+                continue
+            model = str(item.get("model") or "")
+            row = {"time": str(item.get("requestTime") or ""),
+                   "credit": amount if valid else None, "model": model,
+                   "client": str(item.get("client") or ""),
+                   "free_model": model.lower().endswith("-free")}
+            if charged_only:
+                row.update(credit=_clean_credit(amount),
+                           request=str(item.get("inputTrunc") or item.get("input") or ""),
+                           request_id=str(item.get("requestId") or ""),
+                           app_type=str(item.get("appType") or ""),
+                           purpose=str(item.get("agentPurpose") or ""))
+            rows.append(row)
+        if total_requests and len(seen) >= total_requests:
+            complete = True
+            break
+        if len(batch) < USAGE_PAGE_SIZE:
+            complete = not total_requests
+            break
+    if not pages_read:
+        return None
+    rows.sort(key=lambda r: r["time"], reverse=True)
+    spent = round(math.fsum(r["credit"] or 0 for r in rows), 2)
+    limit = USAGE_MAX_ROWS if charged_only else USAGE_MAX_PAGES * USAGE_PAGE_SIZE
+    return {
+        "days": days,
+        "charged_only": charged_only,
+        "total_requests": total_requests,
+        "count": len(rows),
+        "spent": spent,
+        "rows": rows[:limit],
+        "truncated": not complete or len(rows) > limit,
+        "pages": pages_read,
+    }
+
+
+def run_usage(headers, endpoint):
+    """只读查询近 N 天积分消耗明细，不触发任何领取。"""
+    days, charged_only = _usage_options()
+    details = _fetch_usage(headers, endpoint, days=days, charged_only=charged_only)
+    if details is None:
+        return 1, {"result": "ERROR", "report": "消耗记录查询失败或服务暂不支持"}
+    if not charged_only:
+        report = "近 %d 天已读取 %d 次请求，消耗 %s 积分%s" % (
+            days, details["count"], details["spent"], "（部分数据）" if details["truncated"] else "")
+    elif details["count"]:
+        report = "近 %d 天共 %d 笔消耗，合计 %s 积分（窗口内请求 %d 次）" % (
+            days, details["count"], details["spent"], details["total_requests"])
+    else:
+        report = "近 %d 天暂无积分消耗记录（窗口内请求 %d 次）" % (
+            days, details["total_requests"])
+    return 0, {"result": "USAGE", "report": report, **details}
+
+
+def run_growth(headers, endpoint, only=None):
     """成长中心自动化：领旅行礼物→多端任务→等级任务→礼包补偿→活动领奖→补登→连登兑换→开盲盒→能量开 Buddy→派出→汇报。
 
-    各子步骤单独 try，一段失败不影响其余领取；认证或权限拒绝时结束本轮。
+    only: 可选步骤 key 集合；传入时只执行对应阶段，其余阶段跳过（供 Web 单项执行）。
     """
+
+    only = set(only) if only else None
+
+    def _want(*keys):
+        """only 为空时跑完整成长中心；否则只执行命中 key 的阶段。"""
+        return only is None or bool(only.intersection(keys))
+
     base = endpoint + "/v2/activity/growth"
     parts = []
     credits_gained = 0
@@ -2363,296 +2729,299 @@ def run_growth(headers, endpoint):
 
     # --- 1. Buddy 旅行：先领已有礼物，派出放到能量开 Buddy 之后 ---
     # 开 Buddy 会覆盖旅行记录；只有明确 idle 才能开，状态未知也不能放行。
-    travel = None
-    daily_limit = False
-    try:
-        scode, sbody = get(base + "/buddy/travel/status", headers)
-        if scode == CODE_BUDGET_OUT:
-            return 1, {"result": "TIMEOUT",
-                       "report": "时间预算耗尽，成长中心跳过，下次自动重试"}
-        if scode == CODE_NO_NETWORK:
-            # 网络不可达就立刻收手，别把后续 5 个接口的重试+等待全跑一遍
-            return 1, {"result": "NETWORK",
-                       "report": "网络不可达，成长中心跳过（%s）" % (sbody.get("error") or "")}
-        if _check_auth(scode):
-            return 1, _auth_failure(scode, "查旅行状态")
-        if not _note_http(scode, sbody, "查旅行状态", required=True):
-            state = dig(sbody, "state")
-            if state in ("idle", "traveling", "arrived"):
-                travel = state
-                daily_limit = bool(dig(sbody, "daily_limit_reached"))
-            else:
-                parts.append("旅行状态无法识别，跳过开 Buddy 与派出")
-                failures += 1
-                hard_failures += 1
-        if travel == "arrived":
-            record_id = dig(sbody, "record_id")
-            ccode, cbody = post(base + "/buddy/travel/claim", headers, {"record_id": record_id})
-            if _check_auth(ccode):
-                return 1, _auth_failure(ccode, "领旅行礼物")
-            if _api_success(ccode, cbody) and dig(cbody, "reward_credit") is not None:
-                got = as_int(dig(cbody, "reward_credit"))
-                credits_gained += got
-                parts.append("领旅行礼物 +%s 积分" % fmt_credit(got))
-                successes += 1
-                travel = "idle"  # 确认领取成功后，才允许开 Buddy 或派出。
-            else:
-                # 领失败：带出业务 msg，不再说"HTTP 200"；也不派 Buddy 出发，避免覆盖未领取的奖励
-                msg = (dig(cbody, "msg") or "") if isinstance(cbody, dict) else ""
-                parts.append("领旅行礼物失败：%s" % (msg or "HTTP %s" % ccode))
-                failures += 1
-                hard_failures += _is_hard_failure(ccode)
-        if travel == "idle" and daily_limit:
-            # 今日名额已用完：直接收手，不碰 config/depart，省掉两个请求和一条必然的失败
-            parts.append("今日旅行名额已用完")
-        elif travel == "traveling":
-            location = dig(sbody, "location")
-            loc_name = location.get("name", "?") if isinstance(location, dict) else "?"
-            # arrive_at / server_now 是服务端时间戳，比本地时钟可靠
-            parts.append("Buddy 旅行中（%s%s）" % (
-                loc_name, _fmt_eta(dig(sbody, "arrive_at"), dig(sbody, "server_now"))))
-    except Exception as e:
-        parts.append("旅行模块异常（%s: %s）" % (type(e).__name__, e))
-        failures += 1
-        hard_failures += 1
+    if _want("travel_gift", "travel_depart", "lottery"):
+        travel = None
+        daily_limit = False
+        try:
+            scode, sbody = get(base + "/buddy/travel/status", headers)
+            if scode == CODE_BUDGET_OUT:
+                return 1, {"result": "TIMEOUT",
+                           "report": "时间预算耗尽，成长中心跳过，下次自动重试"}
+            if scode == CODE_NO_NETWORK:
+                # 网络不可达就立刻收手，别把后续 5 个接口的重试+等待全跑一遍
+                return 1, {"result": "NETWORK",
+                           "report": "网络不可达，成长中心跳过（%s）" % (sbody.get("error") or "")}
+            if _check_auth(scode):
+                return 1, _auth_failure(scode, "查旅行状态")
+            if not _note_http(scode, sbody, "查旅行状态", required=True):
+                state = dig(sbody, "state")
+                if state in ("idle", "traveling", "arrived"):
+                    travel = state
+                    daily_limit = bool(dig(sbody, "daily_limit_reached"))
+                else:
+                    parts.append("旅行状态无法识别，跳过开 Buddy 与派出")
+                    failures += 1
+                    hard_failures += 1
+            if travel == "arrived" and _want("travel_gift"):
+                record_id = dig(sbody, "record_id")
+                ccode, cbody = post(base + "/buddy/travel/claim", headers, {"record_id": record_id})
+                if _check_auth(ccode):
+                    return 1, _auth_failure(ccode, "领旅行礼物")
+                if _api_success(ccode, cbody) and dig(cbody, "reward_credit") is not None:
+                    got = as_int(dig(cbody, "reward_credit"))
+                    credits_gained += got
+                    parts.append("领旅行礼物 +%s 积分" % fmt_credit(got))
+                    successes += 1
+                    travel = "idle"  # 确认领取成功后，才允许开 Buddy 或派出。
+                else:
+                    # 领失败：带出业务 msg，不再说"HTTP 200"；也不派 Buddy 出发，避免覆盖未领取的奖励
+                    msg = (dig(cbody, "msg") or "") if isinstance(cbody, dict) else ""
+                    parts.append("领旅行礼物失败：%s" % (msg or "HTTP %s" % ccode))
+                    failures += 1
+                    hard_failures += _is_hard_failure(ccode)
+            if _want("travel_depart", "travel_gift"):
+                if travel == "idle" and daily_limit:
+                    # 今日名额已用完：直接收手，不碰 config/depart，省掉两个请求和一条必然的失败
+                    parts.append("今日旅行名额已用完")
+                elif travel == "traveling":
+                    location = dig(sbody, "location")
+                    loc_name = location.get("name", "?") if isinstance(location, dict) else "?"
+                    # arrive_at / server_now 是服务端时间戳，比本地时钟可靠
+                    parts.append("Buddy 旅行中（%s%s）" % (
+                        loc_name, _fmt_eta(dig(sbody, "arrive_at"), dig(sbody, "server_now"))))
+        except Exception as e:
+            parts.append("旅行模块异常（%s: %s）" % (type(e).__name__, e))
+            failures += 1
+            hard_failures += 1
 
     # --- 2. 多端任务领奖（桌面 + 小程序通道，按 task_code 去重；不伪造任何事件）---
-    attempted_accepts = set()
-    attempted_claims = set()
-    pending_task_hints = {}
-    task_channels = (
-        ("桌面", headers, False),
-        ("小程序", dict(headers, **MINIPROGRAM_HEADERS), True),
-    )
-    for ch_label, ch_headers, is_optional in task_channels:
-        if _budget_left() <= 0:
-            if not is_optional:
-                parts.append("时间预算耗尽，任务领奖跳过")
-            break
-        try:
-            tcode, tbody = get(base + "/tasks", ch_headers)
-            if is_optional and tcode in (400, 403, 404):
-                continue
-            if _check_auth(tcode):
-                return _stop_for_auth(tcode, "查%s任务列表" % (ch_label if is_optional else ""))
-            if not _note_http(tcode, tbody, "查%s任务列表" % (ch_label if is_optional else ""),
-                              required=200 <= tcode < 300):
-                tasks = [t for t in (dig(tbody, "tasks") or [])
-                         if isinstance(t, dict) and _safe_route_token(t.get("task_code"))]
-                titles = {t["task_code"]: t.get("title", t["task_code"]) for t in tasks}
-                pending = list(dict.fromkeys(
-                    t["task_code"] for t in tasks
-                    if t["task_code"] not in attempted_accepts and not t.get("locked")
-                    and t.get("accept_status") == "not_accepted"
-                ))
-                permission_denied = False
-                for i in range(0, len(pending), 20):   # 分批，别把 body 撑大
-                    if _budget_left() <= 0:
-                        parts.append("时间预算耗尽，剩余任务下次再接单")
-                        break
-                    batch = pending[i:i + 20]
-                    attempted_accepts.update(batch)
-                    acode, abody = post(base + "/tasks/accept", ch_headers,
-                                        {"task_codes": batch})
-                    if is_optional and acode == 403:
-                        permission_denied = True
-                        break
-                    if _check_auth(acode):
-                        return _stop_for_auth(acode, "接任务单（%s）" % ch_label)
-                    accepted = _api_json_success(acode, abody)
-                    results = dig(abody, "results") if accepted else None
-                    if not isinstance(results, list):
-                        results = [{"task_code": c,
-                                    "status": "ok" if accepted else "error",
-                                    "message": dig(abody, "msg")} for c in batch]
-                    for r in results:
-                        title = titles.get(r.get("task_code"), r.get("task_code"))
-                        if r.get("status") == "error":
-                            parts.append("领取任务「%s」失败：%s" % (
-                                title, r.get("message") or "HTTP %s" % acode))
-                            failures += 1
-                            hard_failures += _is_hard_failure(acode)
-                        else:
-                            parts.append("领取任务「%s」（进度开始计）" % title)
-                            successes += 1
-                if permission_denied:
+    if _want("tasks"):
+        attempted_accepts = set()
+        attempted_claims = set()
+        pending_task_hints = {}
+        task_channels = (
+            ("桌面", headers, False),
+            ("小程序", dict(headers, **MINIPROGRAM_HEADERS), True),
+        )
+        for ch_label, ch_headers, is_optional in task_channels:
+            if _budget_left() <= 0:
+                if not is_optional:
+                    parts.append("时间预算耗尽，任务领奖跳过")
+                break
+            try:
+                tcode, tbody = get(base + "/tasks", ch_headers)
+                if is_optional and tcode in (400, 403, 404):
                     continue
-                for t in tasks:
-                    if _budget_left() <= 0:
-                        parts.append("时间预算耗尽，剩余任务奖下次再领")
-                        break
-                    code = t["task_code"]
-                    if code in attempted_claims or t.get("locked") or t.get("accept_status") == "claimed" or t.get("claimed"):
-                        continue
-                    if t.get("accept_status") != "completed" and not _task_progress_done(t):
-                        if t.get("valid_end") and len(pending_task_hints) < 10:
-                            pending_task_hints.setdefault(code, {
-                                "source": ch_label,
-                                "task_code": code,
-                                "title": titles.get(code, code),
-                                "valid_end": t.get("valid_end"),
-                                "reward_credit": as_int(t.get("reward_credit"), 0),
-                            })
-                        continue
-                    attempted_claims.add(code)
-                    pending_task_hints.pop(code, None)
-                    title = titles.get(code, code)
-                    try:
-                        ccode, cbody = post(base + "/tasks/%s/claim" % code, ch_headers, {})
-                        if is_optional and ccode == 403:
+                if _check_auth(tcode):
+                    return _stop_for_auth(tcode, "查%s任务列表" % (ch_label if is_optional else ""))
+                if not _note_http(tcode, tbody, "查%s任务列表" % (ch_label if is_optional else ""),
+                                  required=200 <= tcode < 300):
+                    tasks = [t for t in (dig(tbody, "tasks") or [])
+                             if isinstance(t, dict) and _safe_route_token(t.get("task_code"))]
+                    titles = {t["task_code"]: t.get("title", t["task_code"]) for t in tasks}
+                    pending = list(dict.fromkeys(
+                        t["task_code"] for t in tasks
+                        if t["task_code"] not in attempted_accepts and not t.get("locked")
+                        and t.get("accept_status") == "not_accepted"
+                    ))
+                    permission_denied = False
+                    for i in range(0, len(pending), 20):   # 分批，别把 body 撑大
+                        if _budget_left() <= 0:
+                            parts.append("时间预算耗尽，剩余任务下次再接单")
                             break
-                        if _check_auth(ccode):
-                            return _stop_for_auth(ccode, "领任务奖「%s」" % title)
-                        claimed = _api_json_success(ccode, cbody)
-                        if claimed and not dig(cbody, "already_claimed"):
-                            rc = _first_int(cbody, "credit", t.get("reward_credit"))
-                            re_ = _first_int(cbody, "energy", t.get("reward_energy"))
-                            credits_gained += rc
-                            parts.append("领任务奖「%s」+credit%s+energy%s" % (title, rc, re_))
-                            successes += 1
-                        elif claimed:
-                            parts.append("任务奖「%s」已领过" % title)
-                        else:
-                            parts.append("领任务奖「%s」失败：%s" % (
-                                title, dig(cbody, "msg") or "HTTP %s" % ccode))
+                        batch = pending[i:i + 20]
+                        attempted_accepts.update(batch)
+                        acode, abody = post(base + "/tasks/accept", ch_headers,
+                                            {"task_codes": batch})
+                        if is_optional and acode == 403:
+                            permission_denied = True
+                            break
+                        if _check_auth(acode):
+                            return _stop_for_auth(acode, "接任务单（%s）" % ch_label)
+                        accepted = _api_json_success(acode, abody)
+                        results = dig(abody, "results") if accepted else None
+                        if not isinstance(results, list):
+                            results = [{"task_code": c,
+                                        "status": "ok" if accepted else "error",
+                                        "message": dig(abody, "msg")} for c in batch]
+                        for r in results:
+                            title = titles.get(r.get("task_code"), r.get("task_code"))
+                            if r.get("status") == "error":
+                                parts.append("领取任务「%s」失败：%s" % (
+                                    title, r.get("message") or "HTTP %s" % acode))
+                                failures += 1
+                                hard_failures += _is_hard_failure(acode)
+                            else:
+                                parts.append("领取任务「%s」（进度开始计）" % title)
+                                successes += 1
+                    if permission_denied:
+                        continue
+                    for t in tasks:
+                        if _budget_left() <= 0:
+                            parts.append("时间预算耗尽，剩余任务奖下次再领")
+                            break
+                        code = t["task_code"]
+                        if code in attempted_claims or t.get("locked") or t.get("accept_status") == "claimed" or t.get("claimed"):
+                            continue
+                        if t.get("accept_status") != "completed" and not _task_progress_done(t):
+                            if t.get("valid_end") and len(pending_task_hints) < 10:
+                                pending_task_hints.setdefault(code, {
+                                    "source": ch_label,
+                                    "task_code": code,
+                                    "title": titles.get(code, code),
+                                    "valid_end": t.get("valid_end"),
+                                    "reward_credit": as_int(t.get("reward_credit"), 0),
+                                })
+                            continue
+                        attempted_claims.add(code)
+                        pending_task_hints.pop(code, None)
+                        title = titles.get(code, code)
+                        try:
+                            ccode, cbody = post(base + "/tasks/%s/claim" % code, ch_headers, {})
+                            if is_optional and ccode == 403:
+                                break
+                            if _check_auth(ccode):
+                                return _stop_for_auth(ccode, "领任务奖「%s」" % title)
+                            claimed = _api_json_success(ccode, cbody)
+                            if claimed and not dig(cbody, "already_claimed"):
+                                rc = _first_int(cbody, "credit", t.get("reward_credit"))
+                                re_ = _first_int(cbody, "energy", t.get("reward_energy"))
+                                credits_gained += rc
+                                parts.append("领任务奖「%s」+credit%s+energy%s" % (title, rc, re_))
+                                successes += 1
+                            elif claimed:
+                                parts.append("任务奖「%s」已领过" % title)
+                            else:
+                                parts.append("领任务奖「%s」失败：%s" % (
+                                    title, dig(cbody, "msg") or "HTTP %s" % ccode))
+                                failures += 1
+                                hard_failures += _is_hard_failure(ccode)
+                        except Exception as e:
+                            parts.append("领任务奖「%s」异常（%s: %s）" % (
+                                code, type(e).__name__, e))
                             failures += 1
-                            hard_failures += _is_hard_failure(ccode)
-                    except Exception as e:
-                        parts.append("领任务奖「%s」异常（%s: %s）" % (
-                            code, type(e).__name__, e))
-                        failures += 1
-                        hard_failures += 1
-        except Exception as e:
-            if not is_optional:
-                parts.append("任务模块异常（%s: %s）" % (type(e).__name__, e))
-                failures += 1
-                hard_failures += 1
+                            hard_failures += 1
+            except Exception as e:
+                if not is_optional:
+                    parts.append("任务模块异常（%s: %s）" % (type(e).__name__, e))
+                    failures += 1
+                    hard_failures += 1
 
-    pending_activities.extend(pending_task_hints.values())
+        pending_activities.extend(pending_task_hints.values())
 
-    # --- 2b. 等级任务领奖（仅读取并补领已完成未领的奖励，无 /v2 前缀；404/400 静默跳过）---
-    if _budget_left() > 0:
-        try:
-            lcode, lbody = get(endpoint + "/activity/growth/tasks", headers)
-            if lcode == 401:
-                return _stop_for_auth(lcode, "查等级任务")
-            if 200 <= lcode < 300 and _api_success(lcode, lbody):
-                for t in (dig(lbody, "tasks") or []):
-                    if not isinstance(t, dict):
-                        continue
-                    tcode = t.get("code") or t.get("task_code")
-                    if not _safe_route_token(tcode):
-                        continue
-                    tstatus = str(t.get("status") or t.get("accept_status") or "").lower()
-                    if tstatus in ("claimed", "locked") or t.get("locked") or t.get("claimed"):
-                        continue
-                    if tstatus != "completed" and not _task_progress_done(t):
-                        continue
-                    if _budget_left() <= 0:
-                        break
-                    claim_url = "%s/activity/growth/tasks/%s/claim" % (endpoint, tcode)
-                    ccode, cbody = post(claim_url, headers, {})
-                    if ccode == 401:
-                        return _stop_for_auth(ccode, "领等级任务「%s」" % tcode)
-                    if _api_json_success(ccode, cbody) and not dig(cbody, "already_claimed"):
-                        got = _first_int(cbody, "credit", t.get("reward_credit"))
-                        credits_gained += got
-                        parts.append("领等级任务「%s」+%s 积分" % (t.get("title", tcode), fmt_credit(got)))
-                        successes += 1
-        except Exception:
-            pass
+        # --- 2b. 等级任务领奖（仅读取并补领已完成未领的奖励，无 /v2 前缀；404/400 静默跳过）---
+        if _budget_left() > 0:
+            try:
+                lcode, lbody = get(endpoint + "/activity/growth/tasks", headers)
+                if lcode == 401:
+                    return _stop_for_auth(lcode, "查等级任务")
+                if 200 <= lcode < 300 and _api_success(lcode, lbody):
+                    for t in (dig(lbody, "tasks") or []):
+                        if not isinstance(t, dict):
+                            continue
+                        tcode = t.get("code") or t.get("task_code")
+                        if not _safe_route_token(tcode):
+                            continue
+                        tstatus = str(t.get("status") or t.get("accept_status") or "").lower()
+                        if tstatus in ("claimed", "locked") or t.get("locked") or t.get("claimed"):
+                            continue
+                        if tstatus != "completed" and not _task_progress_done(t):
+                            continue
+                        if _budget_left() <= 0:
+                            break
+                        claim_url = "%s/activity/growth/tasks/%s/claim" % (endpoint, tcode)
+                        ccode, cbody = post(claim_url, headers, {})
+                        if ccode == 401:
+                            return _stop_for_auth(ccode, "领等级任务「%s」" % tcode)
+                        if _api_json_success(ccode, cbody) and not dig(cbody, "already_claimed"):
+                            got = _first_int(cbody, "credit", t.get("reward_credit"))
+                            credits_gained += got
+                            parts.append("领等级任务「%s」+%s 积分" % (t.get("title", tcode), fmt_credit(got)))
+                            successes += 1
+            except Exception:
+                pass
 
-    # --- 2c. 礼包与一次性补偿自动领取（/billing/meter/...，不重试写操作；404/企业号静默跳过）---
-    for blabel, status_path, claim_path in (
-        ("新手礼包", "/billing/meter/check-gift-claimed", "/billing/meter/claim-gift"),
-        ("补偿积分", "/billing/meter/compensation-status", "/billing/meter/claim-compensation"),
-    ):
-        if _budget_left() <= 0:
-            break
-        try:
-            bcode, bbody = post(endpoint + status_path, headers, {})
-            if bcode == 401:
-                return _stop_for_auth(bcode, "查%s" % blabel)
-            if not (200 <= bcode < 300 and _api_success(bcode, bbody)):
-                continue
-            if dig(bbody, "active") is True and dig(bbody, "claimed") in (False, 0):
-                credit_num = as_int(dig(bbody, "credit_num"), 0)
-                if credit_num > 0:
-                    ccode, cbody = post(endpoint + claim_path, headers, {})
-                    if ccode == 401:
-                        return _stop_for_auth(ccode, "领%s" % blabel)
-                    if _api_json_success(ccode, cbody):
-                        got = _first_int(cbody, "credit", credit_num)
-                        credits_gained += got
-                        parts.append("领%s +%s 积分" % (blabel, fmt_credit(got)))
-                        successes += 1
-                    elif ccode not in (400, 403, 404):
-                        parts.append("领%s失败：%s" % (blabel, dig(cbody, "msg") or "HTTP %s" % ccode))
-                        failures += 1
-                        hard_failures += _is_hard_failure(ccode)
-        except Exception:
-            pass
-
-    # --- 2d. 活动页任务领奖（仅领取已完成且未入账的任务，不伪造任何浏览或对话事件）---
-    if _budget_left() > 0:
-        mp_headers = dict(headers, **MINIPROGRAM_HEADERS)
-        for camp_code in _discover_campaign_codes(headers, endpoint):
+        # --- 2c. 礼包与一次性补偿自动领取（/billing/meter/...，不重试写操作；404/企业号静默跳过）---
+        for blabel, status_path, claim_path in (
+            ("新手礼包", "/billing/meter/check-gift-claimed", "/billing/meter/claim-gift"),
+            ("补偿积分", "/billing/meter/compensation-status", "/billing/meter/claim-compensation"),
+        ):
             if _budget_left() <= 0:
                 break
             try:
-                qcode, qbody = get(
-                    "%s/portal/activity/tasks?activity_code=%s" % (
-                        endpoint, urllib.parse.quote(camp_code, safe="")),
-                    mp_headers,
-                )
-                if qcode == 401:
-                    return _stop_for_auth(qcode, "查活动任务（%s）" % camp_code)
-                if not (200 <= qcode < 300 and _api_success(qcode, qbody)):
+                bcode, bbody = post(endpoint + status_path, headers, {})
+                if bcode == 401:
+                    return _stop_for_auth(bcode, "查%s" % blabel)
+                if not (200 <= bcode < 300 and _api_success(bcode, bbody)):
                     continue
-                prog_rows = {
-                    p.get("task_code"): p
-                    for p in (dig(qbody, "progress") or [])
-                    if isinstance(p, dict) and p.get("task_code")
-                }
-                for t in (dig(qbody, "tasks") or []):
-                    if not isinstance(t, dict) or not t.get("enabled", 1):
-                        continue
-                    tcode = t.get("task_code")
-                    if not _safe_route_token(tcode):
-                        continue
-                    prow = prog_rows.get(tcode) or {}
-                    if prow.get("claimed_at"):
-                        continue
-                    target = as_int(t.get("target_count"), 0)
-                    cur = as_int(prow.get("progress"), 0)
-                    if prow.get("completed_at") or (target > 0 and cur >= target):
-                        if _budget_left() <= 0:
-                            break
-                        ccode, cbody = post(
-                            "%s/portal/activity/tasks/%s/claim?activity_code=%s" % (
-                                endpoint,
-                                urllib.parse.quote(tcode, safe=""),
-                                urllib.parse.quote(camp_code, safe=""),
-                            ),
-                            mp_headers,
-                            {},
-                        )
+                if dig(bbody, "active") is True and dig(bbody, "claimed") in (False, 0):
+                    credit_num = as_int(dig(bbody, "credit_num"), 0)
+                    if credit_num > 0:
+                        ccode, cbody = post(endpoint + claim_path, headers, {})
                         if ccode == 401:
-                            return _stop_for_auth(ccode, "领活动「%s」" % tcode)
+                            return _stop_for_auth(ccode, "领%s" % blabel)
                         if _api_json_success(ccode, cbody):
-                            got = _first_int(cbody, "credit", t.get("reward_credit"))
+                            got = _first_int(cbody, "credit", credit_num)
                             credits_gained += got
-                            parts.append("领活动「%s」+%s 积分" % (t.get("title", tcode), fmt_credit(got)))
+                            parts.append("领%s +%s 积分" % (blabel, fmt_credit(got)))
                             successes += 1
-                    elif len(pending_activities) < 10:
-                        pending_activities.append({
-                            "source": camp_code,
-                            "task_code": tcode,
-                            "title": t.get("title", tcode),
-                            "reward_credit": as_int(t.get("reward_credit"), 0),
-                        })
+                        elif ccode not in (400, 403, 404):
+                            parts.append("领%s失败：%s" % (blabel, dig(cbody, "msg") or "HTTP %s" % ccode))
+                            failures += 1
+                            hard_failures += _is_hard_failure(ccode)
             except Exception:
                 pass
+
+        # --- 2d. 活动页任务领奖（仅领取已完成且未入账的任务，不伪造任何浏览或对话事件）---
+        if _budget_left() > 0:
+            mp_headers = dict(headers, **MINIPROGRAM_HEADERS)
+            for camp_code in _discover_campaign_codes(headers, endpoint):
+                if _budget_left() <= 0:
+                    break
+                try:
+                    qcode, qbody = get(
+                        "%s/portal/activity/tasks?activity_code=%s" % (
+                            endpoint, urllib.parse.quote(camp_code, safe="")),
+                        mp_headers,
+                    )
+                    if qcode == 401:
+                        return _stop_for_auth(qcode, "查活动任务（%s）" % camp_code)
+                    if not (200 <= qcode < 300 and _api_success(qcode, qbody)):
+                        continue
+                    prog_rows = {
+                        p.get("task_code"): p
+                        for p in (dig(qbody, "progress") or [])
+                        if isinstance(p, dict) and p.get("task_code")
+                    }
+                    for t in (dig(qbody, "tasks") or []):
+                        if not isinstance(t, dict) or not t.get("enabled", 1):
+                            continue
+                        tcode = t.get("task_code")
+                        if not _safe_route_token(tcode):
+                            continue
+                        prow = prog_rows.get(tcode) or {}
+                        if prow.get("claimed_at"):
+                            continue
+                        target = as_int(t.get("target_count"), 0)
+                        cur = as_int(prow.get("progress"), 0)
+                        if prow.get("completed_at") or (target > 0 and cur >= target):
+                            if _budget_left() <= 0:
+                                break
+                            ccode, cbody = post(
+                                "%s/portal/activity/tasks/%s/claim?activity_code=%s" % (
+                                    endpoint,
+                                    urllib.parse.quote(tcode, safe=""),
+                                    urllib.parse.quote(camp_code, safe=""),
+                                ),
+                                mp_headers,
+                                {},
+                            )
+                            if ccode == 401:
+                                return _stop_for_auth(ccode, "领活动「%s」" % tcode)
+                            if _api_json_success(ccode, cbody):
+                                got = _first_int(cbody, "credit", t.get("reward_credit"))
+                                credits_gained += got
+                                parts.append("领活动「%s」+%s 积分" % (t.get("title", tcode), fmt_credit(got)))
+                                successes += 1
+                        elif len(pending_activities) < 10:
+                            pending_activities.append({
+                                "source": camp_code,
+                                "task_code": tcode,
+                                "title": t.get("title", tcode),
+                                "reward_credit": as_int(t.get("reward_credit"), 0),
+                            })
+                except Exception:
+                    pass
 
     # --- 3. 补登卡：断登自动补一张，保住连登 ---
     # 官方规则：补登卡上限 4 张、仅可补救当月断登。/streak 的 makeup_dates
@@ -2660,239 +3029,244 @@ def run_growth(headers, endpoint):
     # 放在连登兑换之前：补登会改变连登天数，先补，兑换才能拿到最新解锁状态。
     # 2026-10-01 核对官方 GrowthCenterPage / AllTasksPage 与真实只读日历。
     # 保留每轮最多一张、写请求不重试的限制；空白或异常数据不会触发补登。
-    streak_body = None    # 复用给第 7 段的展示值，避免同一轮打两次 /streak
-    streak_stale = False  # 补登成功会改变连签天数，此时必须重新取
-    if _budget_left() <= 0:
-        parts.append("时间预算耗尽，补登跳过")
-    else:
-        try:
-            mcode, mbody = get(base + "/streak", headers)
-            if _check_auth(mcode):
-                return 1, _auth_failure(mcode, "查连登状态")
-            if not _note_http(mcode, mbody, "查连登状态", required=True):
-                streak_body = mbody
-                # 余额兼容两种形状：{"makeup_cards":{"balance":2}} 与 {"makeup_cards":2}。
-                # 只认前者的话，接口是后者时整个补登会一声不响地永不执行。
-                cards_obj = dig(mbody, "makeup_cards")
-                cards = as_int(cards_obj.get("balance")) if isinstance(cards_obj, dict) \
-                    else as_int(cards_obj)
-                dates = []
-                if cards > 0:
-                    hcode, hbody = get(base + "/heatmap", headers)
-                    if _check_auth(hcode):
-                        return 1, _auth_failure(hcode, "查补登日历")
-                    if not _note_http(hcode, hbody, "查补登日历", required=True):
-                        dates = _makeup_candidates(mbody, hbody)
-                if dates:
-                    made_up = 0
-                    for d in dates[:min(cards, MAKEUP_MAX_PER_RUN)]:
-                        if _budget_left() <= 0:
-                            parts.append("时间预算耗尽，剩余补登下次再做")
-                            break
-                        ucode, ubody = post(base + "/makeup-cards/use", headers,
-                                            {"target_date": d})
-                        if _check_auth(ucode):
-                            return 1, _auth_failure(ucode, "补登 %s" % d)
-                        if _api_success(ucode, ubody):
-                            cards -= 1
-                            made_up += 1
-                            streak_stale = True
-                            # 优先报服务端给的余额，本地递减只是接口没给时的兜底
-                            left_obj = dig(ubody, "makeup_cards")
-                            left_cards = as_int(left_obj.get("balance"), cards) \
-                                if isinstance(left_obj, dict) else as_int(left_obj, cards)
-                            parts.append("补登 %s（剩 %s 张卡）" % (d, left_cards))
-                            cards = max(0, left_cards)
-                            successes += 1
-                        else:
-                            msg = dig(ubody, "msg") or ""
-                            if ucode == 400 and str(msg).strip().lower() == "date is not broken, no makeup needed":
-                                # 查询后被客户端或另一轮补上，是正常竞争；不再当作失败刷日志。
-                                parts.append("%s 已活跃或已补登，无需再次补登" % d)
+    if _want("makeup_redeem"):
+        streak_body = None    # 复用给第 7 段的展示值，避免同一轮打两次 /streak
+        streak_stale = False  # 补登成功会改变连签天数，此时必须重新取
+        if _budget_left() <= 0:
+            parts.append("时间预算耗尽，补登跳过")
+        else:
+            try:
+                mcode, mbody = get(base + "/streak", headers)
+                if _check_auth(mcode):
+                    return 1, _auth_failure(mcode, "查连登状态")
+                if not _note_http(mcode, mbody, "查连登状态", required=True):
+                    streak_body = mbody
+                    # 余额兼容两种形状：{"makeup_cards":{"balance":2}} 与 {"makeup_cards":2}。
+                    # 只认前者的话，接口是后者时整个补登会一声不响地永不执行。
+                    cards_obj = dig(mbody, "makeup_cards")
+                    cards = as_int(cards_obj.get("balance")) if isinstance(cards_obj, dict) \
+                        else as_int(cards_obj)
+                    dates = []
+                    if cards > 0:
+                        hcode, hbody = get(base + "/heatmap", headers)
+                        if _check_auth(hcode):
+                            return 1, _auth_failure(hcode, "查补登日历")
+                        if not _note_http(hcode, hbody, "查补登日历", required=True):
+                            dates = _makeup_candidates(mbody, hbody)
+                    if dates:
+                        made_up = 0
+                        for d in dates[:min(cards, MAKEUP_MAX_PER_RUN)]:
+                            if _budget_left() <= 0:
+                                parts.append("时间预算耗尽，剩余补登下次再做")
                                 break
-                            parts.append("补登 %s 失败：%s" % (d, msg or "HTTP %s" % ucode))
-                            failures += 1
-                            hard_failures += 1
-                            break
-                    if made_up and len(dates) > made_up and cards > 0:
-                        parts.append("另有 %s 天可补、剩 %s 张卡，下轮继续" % (
-                            len(dates) - made_up, cards))
-        except Exception as e:
-            parts.append("补登模块异常（%s: %s）" % (type(e).__name__, e))
-            failures += 1
-            hard_failures += 1
+                            ucode, ubody = post(base + "/makeup-cards/use", headers,
+                                                {"target_date": d})
+                            if _check_auth(ucode):
+                                return 1, _auth_failure(ucode, "补登 %s" % d)
+                            if _api_success(ucode, ubody):
+                                cards -= 1
+                                made_up += 1
+                                streak_stale = True
+                                # 优先报服务端给的余额，本地递减只是接口没给时的兜底
+                                left_obj = dig(ubody, "makeup_cards")
+                                left_cards = as_int(left_obj.get("balance"), cards) \
+                                    if isinstance(left_obj, dict) else as_int(left_obj, cards)
+                                parts.append("补登 %s（剩 %s 张卡）" % (d, left_cards))
+                                cards = max(0, left_cards)
+                                successes += 1
+                            else:
+                                msg = dig(ubody, "msg") or ""
+                                if ucode == 400 and str(msg).strip().lower() == "date is not broken, no makeup needed":
+                                    # 查询后被客户端或另一轮补上，是正常竞争；不再当作失败刷日志。
+                                    parts.append("%s 已活跃或已补登，无需再次补登" % d)
+                                    break
+                                parts.append("补登 %s 失败：%s" % (d, msg or "HTTP %s" % ucode))
+                                failures += 1
+                                hard_failures += 1
+                                break
+                        if made_up and len(dates) > made_up and cards > 0:
+                            parts.append("另有 %s 天可补、剩 %s 张卡，下轮继续" % (
+                                len(dates) - made_up, cards))
+            except Exception as e:
+                parts.append("补登模块异常（%s: %s）" % (type(e).__name__, e))
+                failures += 1
+                hard_failures += 1
 
     # --- 4. 连登奖励兑换（入门/进阶/巅峰三档，附积分/能量/补登卡/抽奖机会）---
     # 入门 7 天、进阶 14 天、巅峰 28 天解锁。summary 只报 claimed/locked 两种
     # 已见状态；"非 claimed 且非 locked"即视为可兑换去尝试，被服务端拒绝时按
     # 普通业务失败处理（不算硬失败）。
-    if _budget_left() <= 0:
-        parts.append("时间预算耗尽，连登兑换跳过")
-    else:
-        try:
-            rcode, rbody = get(base + "/redeem/summary", headers)
-            if _check_auth(rcode):
-                return 1, _auth_failure(rcode, "查连登兑换")
-            if not _note_http(rcode, rbody, "查连登兑换"):
-                # tier 传**档位标识**（"7d"/"14d"/"28d"），不是天数也不是档位名：
-                # 实测传 "starter"/"7"/7 分别得到 unknown tier / unknown tier /
-                # invalid request，只有 "7d" 会 200 兑换成功。权威来源是 GET /streak
-                # 的 redemption_status.tiers[].tier；状态字段仍读 /redeem/summary
-                # 的 starter/advanced/legendary_status，两者一一对应。
-                for tier, status_key, label, days in _REDEEM_TIERS:
-                    if _budget_left() <= 0:
-                        parts.append("时间预算耗尽，剩余连登兑换下次再领")
-                        break
-                    status = dig(rbody, status_key + "_status")
-                    # 字段缺失（None）同样跳过：接口改版时不该让脚本对三档无脑 POST。
-                    # 注意别在这里再加 *_count 之类的"双保险"：实测响应里
-                    # starter_count=1 与 total_consumed=0 并存，count 到底是
-                    # "已兑换次数"还是"可兑换次数"并不确定，猜错就会把整段静默关掉。
-                    if not status or status in ("claimed", "locked"):
-                        continue
-                    c2code, c2body = post(base + "/redeem", headers,
-                                          {"tier": tier, "client_token": _client_token()})
-                    # 档位标识被判为未知时退回天数再试一次：这类 400 是参数校验阶段
-                    # 的拒绝，服务端没兑换任何东西，重试不会重复领取
-                    if _is_unknown_tier(c2code, c2body):
-                        c2code, c2body = post(base + "/redeem", headers,
-                                              {"tier": days, "client_token": _client_token()})
-                    # 403「连登天数不足」是业务常态，必须**先于** _check_auth 判断：
-                    # _check_auth 会结束认证/权限拒绝的流程，若让它先跑，未解锁档位
-                    # 会被当成权限拒绝并直接中止整个成长中心。
-                    if _is_tier_locked(c2code, c2body):
-                        parts.append("连登兑换「%s」未解锁（连登天数不足）" % label)
-                        continue
-                    if _check_auth(c2code):
-                        return 1, _auth_failure(c2code, "连登兑换「%s」" % label)
-                    if 200 <= c2code < 300:
-                        credits_gained += as_int(dig(c2body, "credit_granted"))
-                        parts.append("连登兑换「%s」%s" % (label, _redeem_reward_desc(c2body, tier)))
-                        successes += 1
-                    else:
-                        msg = dig(c2body, "msg") or ""
-                        parts.append("连登兑换「%s」失败：%s" % (label, msg or "HTTP %s" % c2code))
-                        failures += 1
-                        hard_failures += _is_hard_failure(c2code)
-        except Exception as e:
-            parts.append("连登兑换模块异常（%s: %s）" % (type(e).__name__, e))
-            failures += 1
-            hard_failures += 1
-
-    # --- 5. 盲盒/抽奖（draw 必须带 client_token，缺了会 400）---
-    if _budget_left() <= 0:
-        parts.append("时间预算耗尽，盲盒跳过")
-    else:
-        try:
-            lcode, lbody = get(base + "/lottery/chances", headers)
-            if _check_auth(lcode):
-                return 1, _auth_failure(lcode, "查抽奖机会")
-            chances = 0 if _note_http(lcode, lbody, "查抽奖机会") else as_int(dig(lbody, "balance"))
-            if chances > 0:
-                dcode, dbody = post(base + "/lottery/draw", headers,
-                                    {"client_token": _client_token()})
-                if _check_auth(dcode):
-                    return 1, _auth_failure(dcode, "开盲盒")
-                if 200 <= dcode < 300:
-                    prize = dig(dbody, "prize_name") or dig(dbody, "prize") or "未知"
-                    if not isinstance(prize, str):
-                        # prize 可能是对象/数字；直接 += 会抛 TypeError，把一次已经中了的
-                        # 抽奖变成"模块异常"，奖品名和下面这句提醒双双丢失
-                        prize = str(prize)
-                    # 奖池含实物周边（冰箱贴/胸针/杯子），中奖后要用户自己去填收件信息，
-                    # 脚本代填不了也绝不该代填——但必须提醒，否则奖品会卡在未填地址状态。
-                    if dig(dbody, "need_address") or dig(dbody, "require_address"):
-                        prize += "（实物奖，需到成长中心填写收件信息）"
-                    parts.append("开盲盒获得：%s" % prize)
-                    successes += 1
-                    # 一轮只开一次：这条写路径不可逆，剩下的机会留给下一轮更稳妥
-                    if chances > 1:
-                        parts.append("还剩 %s 次抽奖机会，下轮继续" % (chances - 1))
-                else:
-                    msg = dig(dbody, "msg") or ""
-                    if _is_no_chance(msg):
-                        # 次数为 0 是常态（次数来自连登兑换），不是故障：计入失败会让
-                        # 轮询每轮强制落盘，还会把常态算进失败统计
-                        parts.append("开盲盒：%s" % (msg or "无抽奖机会"))
-                    else:
-                        parts.append("开盲盒失败：%s" % (msg or "HTTP %s" % dcode))
-                        failures += 1
-                        hard_failures += _is_hard_failure(dcode)
-        except Exception as e:
-            parts.append("盲盒模块异常（%s: %s）" % (type(e).__name__, e))
-            failures += 1
-            hard_failures += 1
-
-    # --- 6. Buddy 盲盒（能量攒够 cost_per_open 就开；能量没有其它消耗出口）---
-    if travel != "idle":
-        parts.append("Buddy 盲盒跳过：%s" % (
-            "旅行尚未结束或礼物尚未领到" if travel in ("traveling", "arrived") else "旅行状态未知"))
-    elif _budget_left() <= 0:
-        parts.append("时间预算耗尽，Buddy 盲盒跳过")
-    else:
-        try:
-            qcode, qbody = get(base + "/buddy/quota", headers)
-            if _check_auth(qcode):
-                return 1, _auth_failure(qcode, "查 Buddy 能量")
-            if not _note_http(qcode, qbody, "查 Buddy 能量"):
-                affordable = as_int(dig(qbody, "affordable"))
-                max_open = as_int(dig(qbody, "max_open_count"), 1) or 1
-                if affordable > 0:
-                    count = min(affordable, max_open)
-                    ocode, obody = post(base + "/buddy/open", headers,
-                                        {"count": count, "client_token": _client_token()})
-                    if _check_auth(ocode):
-                        return 1, _auth_failure(ocode, "开 Buddy 盲盒")
-                    if 200 <= ocode < 300:
-                        name = dig(obody, "buddy") or dig(obody, "name") or dig(obody, "buddies")
-                        if not isinstance(name, str):
-                            name = "新 Buddy"
-                        parts.append("开 Buddy 盲盒 ×%s（%s）" % (count, name))
-                        successes += 1
-                    else:
-                        msg = dig(obody, "msg") or ""
-                        parts.append("开 Buddy 盲盒失败：%s" % (msg or "HTTP %s" % ocode))
-                        failures += 1
-                        hard_failures += _is_hard_failure(ocode)
-        except Exception as e:
-            parts.append("Buddy 盲盒模块异常（%s: %s）" % (type(e).__name__, e))
-            failures += 1
-            hard_failures += 1
-
-    # --- 6b. 最后派出：既不覆盖在途礼物，也让每天只跑一次的用户有机会开 Buddy ---
-    if travel == "idle" and not daily_limit:
+    if _want("makeup_redeem"):
         if _budget_left() <= 0:
-            parts.append("时间预算耗尽，派 Buddy 跳过")
+            parts.append("时间预算耗尽，连登兑换跳过")
         else:
             try:
-                ccode, cbody = get(base + "/buddy/travel/config", headers)
-                if _check_auth(ccode):
-                    return _stop_for_auth(ccode, "查旅行配置")
-                if not _note_http(ccode, cbody, "查旅行配置", required=True):
-                    locs = dig(cbody, "locations")
-                    if locs and isinstance(locs[0], dict):
-                        dcode, dbody = post(base + "/buddy/travel/depart", headers,
-                                            {"location_id": locs[0].get("id")})
-                        msg = str(dig(dbody, "msg") or "")
-                        if dcode == 403 and msg.strip().lower() == "no active buddy":
-                            parts.append("派 Buddy 跳过：尚未领养 Buddy")
-                        elif _check_auth(dcode):
-                            return _stop_for_auth(dcode, "派 Buddy")
-                        elif _api_success(dcode, dbody):
-                            location = dig(dbody, "location")
-                            location = location if isinstance(location, dict) else {}
-                            loc_name = location.get("name", "?")
-                            dur = dig(dbody, "duration_hours") or location.get("duration_hours", "?")
-                            parts.append("派 Buddy 去%s（%s 小时后回）" % (loc_name, dur))
+                rcode, rbody = get(base + "/redeem/summary", headers)
+                if _check_auth(rcode):
+                    return 1, _auth_failure(rcode, "查连登兑换")
+                if not _note_http(rcode, rbody, "查连登兑换"):
+                    # tier 传**档位标识**（"7d"/"14d"/"28d"），不是天数也不是档位名：
+                    # 实测传 "starter"/"7"/7 分别得到 unknown tier / unknown tier /
+                    # invalid request，只有 "7d" 会 200 兑换成功。权威来源是 GET /streak
+                    # 的 redemption_status.tiers[].tier；状态字段仍读 /redeem/summary
+                    # 的 starter/advanced/legendary_status，两者一一对应。
+                    for tier, status_key, label, days in _REDEEM_TIERS:
+                        if _budget_left() <= 0:
+                            parts.append("时间预算耗尽，剩余连登兑换下次再领")
+                            break
+                        status = dig(rbody, status_key + "_status")
+                        # 字段缺失（None）同样跳过：接口改版时不该让脚本对三档无脑 POST。
+                        # 注意别在这里再加 *_count 之类的"双保险"：实测响应里
+                        # starter_count=1 与 total_consumed=0 并存，count 到底是
+                        # "已兑换次数"还是"可兑换次数"并不确定，猜错就会把整段静默关掉。
+                        if not status or status in ("claimed", "locked"):
+                            continue
+                        c2code, c2body = post(base + "/redeem", headers,
+                                              {"tier": tier, "client_token": _client_token()})
+                        # 档位标识被判为未知时退回天数再试一次：这类 400 是参数校验阶段
+                        # 的拒绝，服务端没兑换任何东西，重试不会重复领取
+                        if _is_unknown_tier(c2code, c2body):
+                            c2code, c2body = post(base + "/redeem", headers,
+                                                  {"tier": days, "client_token": _client_token()})
+                        # 403「连登天数不足」是业务常态，必须**先于** _check_auth 判断：
+                        # _check_auth 会结束认证/权限拒绝的流程，若让它先跑，未解锁档位
+                        # 会被当成权限拒绝并直接中止整个成长中心。
+                        if _is_tier_locked(c2code, c2body):
+                            parts.append("连登兑换「%s」未解锁（连登天数不足）" % label)
+                            continue
+                        if _check_auth(c2code):
+                            return 1, _auth_failure(c2code, "连登兑换「%s」" % label)
+                        if 200 <= c2code < 300:
+                            credits_gained += as_int(dig(c2body, "credit_granted"))
+                            parts.append("连登兑换「%s」%s" % (label, _redeem_reward_desc(c2body, tier)))
                             successes += 1
                         else:
-                            parts.append("派 Buddy 失败：%s" % (msg or "HTTP %s" % dcode))
+                            msg = dig(c2body, "msg") or ""
+                            parts.append("连登兑换「%s」失败：%s" % (label, msg or "HTTP %s" % c2code))
+                            failures += 1
+                            hard_failures += _is_hard_failure(c2code)
+            except Exception as e:
+                parts.append("连登兑换模块异常（%s: %s）" % (type(e).__name__, e))
+                failures += 1
+                hard_failures += 1
+
+    # --- 5. 盲盒/抽奖（draw 必须带 client_token，缺了会 400）---
+    if _want("lottery"):
+        if _budget_left() <= 0:
+            parts.append("时间预算耗尽，盲盒跳过")
+        else:
+            try:
+                lcode, lbody = get(base + "/lottery/chances", headers)
+                if _check_auth(lcode):
+                    return 1, _auth_failure(lcode, "查抽奖机会")
+                chances = 0 if _note_http(lcode, lbody, "查抽奖机会") else as_int(dig(lbody, "balance"))
+                if chances > 0:
+                    dcode, dbody = post(base + "/lottery/draw", headers,
+                                        {"client_token": _client_token()})
+                    if _check_auth(dcode):
+                        return 1, _auth_failure(dcode, "开盲盒")
+                    if 200 <= dcode < 300:
+                        prize = dig(dbody, "prize_name") or dig(dbody, "prize") or "未知"
+                        if not isinstance(prize, str):
+                            # prize 可能是对象/数字；直接 += 会抛 TypeError，把一次已经中了的
+                            # 抽奖变成"模块异常"，奖品名和下面这句提醒双双丢失
+                            prize = str(prize)
+                        # 奖池含实物周边（冰箱贴/胸针/杯子），中奖后要用户自己去填收件信息，
+                        # 脚本代填不了也绝不该代填——但必须提醒，否则奖品会卡在未填地址状态。
+                        if dig(dbody, "need_address") or dig(dbody, "require_address"):
+                            prize += "（实物奖，需到成长中心填写收件信息）"
+                        parts.append("开盲盒获得：%s" % prize)
+                        successes += 1
+                        # 一轮只开一次：这条写路径不可逆，剩下的机会留给下一轮更稳妥
+                        if chances > 1:
+                            parts.append("还剩 %s 次抽奖机会，下轮继续" % (chances - 1))
+                    else:
+                        msg = dig(dbody, "msg") or ""
+                        if _is_no_chance(msg):
+                            # 次数为 0 是常态（次数来自连登兑换），不是故障：计入失败会让
+                            # 轮询每轮强制落盘，还会把常态算进失败统计
+                            parts.append("开盲盒：%s" % (msg or "无抽奖机会"))
+                        else:
+                            parts.append("开盲盒失败：%s" % (msg or "HTTP %s" % dcode))
                             failures += 1
                             hard_failures += _is_hard_failure(dcode)
             except Exception as e:
-                parts.append("派 Buddy 模块异常（%s: %s）" % (type(e).__name__, e))
+                parts.append("盲盒模块异常（%s: %s）" % (type(e).__name__, e))
                 failures += 1
                 hard_failures += 1
+
+    # --- 6. Buddy 盲盒（能量攒够 cost_per_open 就开；能量没有其它消耗出口）---
+    if _want("lottery"):
+        if travel != "idle":
+            parts.append("Buddy 盲盒跳过：%s" % (
+                "旅行尚未结束或礼物尚未领到" if travel in ("traveling", "arrived") else "旅行状态未知"))
+        elif _budget_left() <= 0:
+            parts.append("时间预算耗尽，Buddy 盲盒跳过")
+        else:
+            try:
+                qcode, qbody = get(base + "/buddy/quota", headers)
+                if _check_auth(qcode):
+                    return 1, _auth_failure(qcode, "查 Buddy 能量")
+                if not _note_http(qcode, qbody, "查 Buddy 能量"):
+                    affordable = as_int(dig(qbody, "affordable"))
+                    max_open = as_int(dig(qbody, "max_open_count"), 1) or 1
+                    if affordable > 0:
+                        count = min(affordable, max_open)
+                        ocode, obody = post(base + "/buddy/open", headers,
+                                            {"count": count, "client_token": _client_token()})
+                        if _check_auth(ocode):
+                            return 1, _auth_failure(ocode, "开 Buddy 盲盒")
+                        if 200 <= ocode < 300:
+                            name = dig(obody, "buddy") or dig(obody, "name") or dig(obody, "buddies")
+                            if not isinstance(name, str):
+                                name = "新 Buddy"
+                            parts.append("开 Buddy 盲盒 ×%s（%s）" % (count, name))
+                            successes += 1
+                        else:
+                            msg = dig(obody, "msg") or ""
+                            parts.append("开 Buddy 盲盒失败：%s" % (msg or "HTTP %s" % ocode))
+                            failures += 1
+                            hard_failures += _is_hard_failure(ocode)
+            except Exception as e:
+                parts.append("Buddy 盲盒模块异常（%s: %s）" % (type(e).__name__, e))
+                failures += 1
+                hard_failures += 1
+
+    # --- 6b. 最后派出：既不覆盖在途礼物，也让每天只跑一次的用户有机会开 Buddy ---
+    if _want("travel_depart"):
+        if travel == "idle" and not daily_limit:
+            if _budget_left() <= 0:
+                parts.append("时间预算耗尽，派 Buddy 跳过")
+            else:
+                try:
+                    ccode, cbody = get(base + "/buddy/travel/config", headers)
+                    if _check_auth(ccode):
+                        return _stop_for_auth(ccode, "查旅行配置")
+                    if not _note_http(ccode, cbody, "查旅行配置", required=True):
+                        locs = dig(cbody, "locations")
+                        if locs and isinstance(locs[0], dict):
+                            dcode, dbody = post(base + "/buddy/travel/depart", headers,
+                                                {"location_id": locs[0].get("id")})
+                            msg = str(dig(dbody, "msg") or "")
+                            if dcode == 403 and msg.strip().lower() == "no active buddy":
+                                parts.append("派 Buddy 跳过：尚未领养 Buddy")
+                            elif _check_auth(dcode):
+                                return _stop_for_auth(dcode, "派 Buddy")
+                            elif _api_success(dcode, dbody):
+                                location = dig(dbody, "location")
+                                location = location if isinstance(location, dict) else {}
+                                loc_name = location.get("name", "?")
+                                dur = dig(dbody, "duration_hours") or location.get("duration_hours", "?")
+                                parts.append("派 Buddy 去%s（%s 小时后回）" % (loc_name, dur))
+                                successes += 1
+                            else:
+                                parts.append("派 Buddy 失败：%s" % (msg or "HTTP %s" % dcode))
+                                failures += 1
+                                hard_failures += _is_hard_failure(dcode)
+                except Exception as e:
+                    parts.append("派 Buddy 模块异常（%s: %s）" % (type(e).__name__, e))
+                    failures += 1
+                    hard_failures += 1
 
     # --- 7. 能量 & 连签状态（纯展示值，预算不够就直接不取，不计失败）---
     energy = None
@@ -2940,6 +3314,44 @@ def run_growth(headers, endpoint):
     if tail:
         report += "（%s）" % "，".join(tail)
 
+    # 结构化步骤摘要：供 Web 控制台渲染「今日领取」清单。
+    # 只从已有 parts / tail 归纳，不新增接口请求，也不改动任何领取逻辑。
+    step_specs = (
+        ("travel_depart", "派 Buddy 出行",
+         ("派 Buddy", "Buddy 旅行", "旅行名额已用完"), "等待派出"),
+        ("travel_gift", "成长中心 · 旅行礼物",
+         ("领旅行礼物", "旅行礼物"), "今日无可领礼物"),
+        ("tasks", "多端任务 · 接单与领奖",
+         ("领取任务", "领任务奖", "领等级任务", "领活动", "领新手礼包", "领补偿积分"),
+         "桌面 + 小程序去重"),
+        ("makeup_redeem", "断登补签 & 连登兑换",
+         ("补登", "连登兑换"), "连签无断点"),
+        ("lottery", "开盲盒 & 余额汇总",
+         ("开盲盒", "开 Buddy 盲盒"), "已查剩余积分"),
+    )
+    growth_steps = []
+    for key, title, keywords, idle_detail in step_specs:
+        if only is not None and key not in only:
+            growth_steps.append({"key": key, "title": title, "status": "idle",
+                                 "detail": idle_detail, "credits": 0})
+            continue
+        hits = [p for p in parts if any(kw in p for kw in keywords)]
+        credits = sum(int(m.group(1)) for p in hits
+                      for m in [re.search(r"\+(\d+)\s*积分", p)] if m)
+        if any(("失败" in p or "异常" in p) for p in hits):
+            status = "failed"
+        elif any(("跳过" in p or "预算耗尽" in p) for p in hits) and not credits:
+            status = "skipped"
+        elif hits:
+            status = "done"
+        else:
+            status = "idle"
+        detail = max(hits, key=len)[:80] if hits else idle_detail
+        if key == "lottery" and tail and status == "idle":
+            detail = "，".join(tail)
+        growth_steps.append({"key": key, "title": title, "status": status,
+                             "detail": detail, "credits": credits})
+
     # 已获得的奖励仍保留在汇报里，但不能掩盖其他步骤需要处理的失败。
     # 已识别的正常业务状态（如旅行名额用完、日期无需补登）不会计入 hard_failures。
     result_code = 1 if hard_failures else 0
@@ -2948,6 +3360,7 @@ def run_growth(headers, endpoint):
     idle = (successes == 0 and failures == 0)
     out = {"result": "GROWTH", "report": report, "credits_gained": credits_gained,
            "energy": energy, "streak_days": streak_days, "idle": idle,
+           "growth_steps": growth_steps,
            **({"remaining_credits": remaining_credits} if remaining_credits is not None else {}),
            **({"pending_activities": pending_activities} if pending_activities else {}),
            **({"failures": failures} if failures else {})}
@@ -3125,6 +3538,8 @@ def run_daily(headers, endpoint):
     out["growth_result"] = gout.get("result")
     if "step" in gout:
         out["growth_step"] = gout["step"]
+    if "growth_steps" in gout:
+        out["growth_steps"] = gout["growth_steps"]
     out.update({key: gout[key] for key in GROWTH_REPORT_FIELDS if key in gout})
     # 统一积分口径：本次新领到的 = 签到实发（仅 CLAIMED）+ 成长中心实发。
     # ALREADY 里的 today_credit / total_credits 是历史值，绝不能算进"本次新增"，否则
@@ -3143,22 +3558,29 @@ def run_daily(headers, endpoint):
     return code, out, quiet
 
 
+# 单项步骤命令：与 Web「今日领取」清单的 6 个 key 一一对应，只执行该步骤。
+STEP_ACTIONS = {"step-" + key.replace("_", "-"): key for key in (
+    "checkin", "travel_depart", "travel_gift", "tasks", "makeup_redeem", "lottery")}
 KNOWN_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth",
-                 "status", "claim", "all", "doctor",
-                 "accounts", "bind", "use", "unbind", "help")
+                 "status", "claim", "all", "doctor", "credits", "usage",
+                 "accounts", "bind", "use", "unbind", "help") + tuple(STEP_ACTIONS)
 # 账号管理命令：只操作账号清单，不联网。
 ACCOUNT_ACTIONS = ("accounts", "bind", "use", "unbind")
 # 轮转命令：绑定多个账号时，一个账号跑完自动切下一个。
 ROTATION_ACTIONS = ("auto", "silent", "growth", "silent-poll", "silent-growth")
 # 涉及签到或成长中心写操作的命令共享运行锁。status 和 doctor 可直接执行。
-RUN_LOCK_ACTIONS = ROTATION_ACTIONS + ("claim", "all")
+RUN_LOCK_ACTIONS = ROTATION_ACTIONS + ("claim", "all") + tuple(STEP_ACTIONS)
 
 
 def _help_output():
     return {"result": "HELP", "usage": [
         "signin.py [auto|silent|growth|silent-poll|silent-growth|doctor|status|claim|all] "
         "[--account <账号名|current>]",
-        "signin.py bind <账号名> [--from <凭据文件>] [--force]",
+        "signin.py step-<checkin|travel-depart|travel-gift|tasks|makeup-redeem|lottery> "
+        "[--account <账号名|current>]（只执行单个步骤）",
+        "signin.py credits [--account <账号名|current>]（只读查积分余额与过期明细）",
+        "signin.py usage [--account <账号名|current>]（只读查积分消耗明细；WORKBUDDY_USAGE_DAYS 控制天数）",
+        "signin.py bind [<账号名>] [--from <凭据文件>] [--force]（省略账号名时按凭据自动识别）",
         "signin.py accounts",
         "signin.py use <账号名>",
         "signin.py unbind <账号名>",
@@ -3255,10 +3677,7 @@ def _run_account_command(action, name, source, force):
         if action == "accounts":
             out = dict(list_accounts(), result="ACCOUNTS")
         elif action == "bind":
-            if not name:
-                raise AccountsError("ERROR", "用法：signin.py bind <账号名> "
-                                             "[--from <凭据文件>] [--force]")
-            out = dict(bind_account(name, source, force), result="BOUND")
+            out = dict(bind_account(name or None, source, force), result="BOUND")
         elif action == "use":
             if not name:
                 raise AccountsError("ERROR", "用法：signin.py use <账号名>")
@@ -3292,6 +3711,24 @@ def _dispatch(action, headers, endpoint):
 
     if action == "growth":
         code, out = run_growth(headers, endpoint)
+        out["needs_attention"] = code != 0
+        return code, out, False, []
+
+    if action == "credits":
+        code, out = run_credits(headers, endpoint)
+        return code, out, False, []
+
+    if action == "usage":
+        code, out = run_usage(headers, endpoint)
+        return code, out, False, []
+
+    if action in STEP_ACTIONS:
+        key = STEP_ACTIONS[action]
+        if key == "checkin":
+            code, out = run_auto(headers, endpoint)
+        else:
+            code, out = run_growth(headers, endpoint, only=(key,))
+        out["step"] = key
         out["needs_attention"] = code != 0
         return code, out, False, []
 
@@ -3426,7 +3863,7 @@ def _run_rotation(action, contexts, warnings):
         credits += as_int(out.get("credits_gained"), 0)
         row = {"account": label or "客户端当前登录", "result": out.get("result"),
                "code": code, "report": out.get("report")}
-        row.update({key: out[key] for key in GROWTH_REPORT_FIELDS + ("step", "growth_step")
+        row.update({key: out[key] for key in GROWTH_REPORT_FIELDS + ("step", "growth_step", "growth_steps")
                     if key in out})
         if out.get("uid_hint"):
             row["uid"] = out["uid_hint"]
